@@ -163,13 +163,15 @@ function klasifikovatOdpoved({ telo, duveryhodneKotvyPem, ocekavanySubjekt }) {
 // jednoho volání — přesně JEDEN HTTP pokus, výsledek se vždy zapíše (i
 // timeout/síťová chyba — jako "nejisté", NIKDY tiše zahozeno).
 async function zpracovatZamcenouTrzbu(db, trzbaRow, opts) {
-  const { rezim, mockUrl, timeoutMs = 15000, certificatePem, privateKeyPem, eicPopl, duveryhodneKotvyPem = [], ocekavanySubjekt, maxPokusu = 10 } = opts;
-  if (rezim !== REZIM.LOCAL_MOCK) {
-    // Krok 3d je výslovně omezen na lokální TEST/mock (zadání, bod 10) —
-    // tahle funkce REZIM.OFFICIAL_PLAYGROUND vůbec nepřijme, aby ji nešlo
-    // omylem zapojit do automatizovaného odesílání na Playground/produkci
-    // dřív, než to bude samostatně schváleno.
-    throw new Error('eet/odesilaci-sluzba.js smí v tomto kroku pracovat jen s REZIM.LOCAL_MOCK.');
+  const { rezim, mockUrl, timeoutMs = 15000, certificatePem, privateKeyPem, eicPopl, duveryhodneKotvyPem = [], ocekavanySubjekt, maxPokusu = 10, potvrzenoOdeslaniNaProdukci } = opts;
+  if (rezim !== REZIM.LOCAL_MOCK && rezim !== REZIM.OFFICIAL_PRODUCTION) {
+    // Krok 3d omezovalo tuhle funkci jen na lokální TEST/mock. Krok 3e
+    // (automatizované produkční odesílání, schváleno majitelkou) k tomu
+    // přidal VÝHRADNĚ REZIM.OFFICIAL_PRODUCTION — REZIM.OFFICIAL_PLAYGROUND
+    // je a zůstává jen pro ruční připravený ověřovací skript
+    // (tests/eet-krok3d-pripraveny-overovaci-pokus.test.js), NIKDY pro
+    // automatizované odesílání (okamžité po platbě ani dávkový worker).
+    throw new Error(`eet/odesilaci-sluzba.js smí pracovat jen s REZIM.LOCAL_MOCK nebo REZIM.OFFICIAL_PRODUCTION (dostal: ${rezim}).`);
   }
   if (!(timeoutMs > 0) || timeoutMs > MAX_BEZPECNY_TIMEOUT_MS) {
     // Bod 7 — timeoutMs musí zůstat bezpečně (2×) pod 5minutovým "stale"
@@ -231,7 +233,7 @@ async function zpracovatZamcenouTrzbu(db, trzbaRow, opts) {
   let klasifikace;
   let httpStatus = null;
   try {
-    const odpoved = await odeslatZpravu(podepsana, { rezim, mockUrl, timeoutMs });
+    const odpoved = await odeslatZpravu(podepsana, { rezim, mockUrl, timeoutMs, potvrzenoOdeslaniNaProdukci });
     httpStatus = odpoved.httpStatus;
     klasifikace = klasifikovatOdpoved({ telo: odpoved.telo, duveryhodneKotvyPem, ocekavanySubjekt });
   } catch (e) {

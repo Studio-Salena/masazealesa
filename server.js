@@ -2328,6 +2328,29 @@ async function ziskatEetKonfiguraci(client) {
   return { zapnuta: m.eet_evidence_zapnuta === 'true', idJednotky: m.eet_id_jednotky || '', idPokl: m.eet_id_pokl || '', eicPopl: m.eet_eic_popl || '' };
 }
 
+// ── Krok 3e: skutečný produkční certifikát ──
+// "EET_CERT_PEM"/"EET_KEY_PEM" obsahují PŘÍMO OBSAH PEM (ne cestu k souboru)
+// — stejný vzor jako GOOGLE_CALENDAR_SA_KEY (google-kalendar.js): na Renderu
+// se proměnné prostředí nastavují jako text, ne jako cesta k souboru na
+// disku, který tam neexistuje. Certifikát/klíč se SEM nikdy nedostanou přes
+// git (viz .gitignore) ani přes chat — majitelka je vkládá přímo do Render
+// dashboardu. Důvěryhodná kotva pro ověření ODPOVĚDI od FS (ca_ica-public-ca)
+// je naproti tomu VEŘEJNÝ certifikát, commitnutý v eet_specifikace/ (viz
+// MANIFEST.md) — není potřeba žádná další proměnná prostředí pro ni.
+let produkcniEetOptsCache;
+function ziskatProdukcniEetOpts() {
+  if (produkcniEetOptsCache !== undefined) return produkcniEetOptsCache;
+  const certificatePem = process.env.EET_CERT_PEM;
+  const privateKeyPem = process.env.EET_KEY_PEM;
+  if (!certificatePem || !privateKeyPem) {
+    produkcniEetOptsCache = null;
+    return produkcniEetOptsCache;
+  }
+  const duveryhodnaKotva = fs.readFileSync(path.join(__dirname, 'eet_specifikace', 'ca_ica-public-ca-rsa-06-2022.pem'), 'utf8');
+  produkcniEetOptsCache = { certificatePem, privateKeyPem, duveryhodneKotvyPem: [duveryhodnaKotva] };
+  return produkcniEetOptsCache;
+}
+
 // Zaevidování JEDNOHO zdroje skutečné platby/vratky do evidovana_trzba —
 // vždy voláno PO zápisu reálného peněžního řádku (platby/prodeje/poukazy/...)
 // a PŘED COMMIT téže transakce, takže se obojí zapíše, nebo nic (atomicita).
@@ -2368,23 +2391,37 @@ async function naplanovatOkamziteOdeslaniPoPlatbe(vysledekZaevidovani) {
   try {
     const { rows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_odesilani_pozastaveno'`);
     if (!rows[0] || rows[0].hodnota !== 'false') return; // výchozí: zapauzováno
-    const mockUrl = process.env.EET_TEST_MOCK_URL;
-    const certificatePem = process.env.EET_PLAYGROUND_CERT_PEM && require('fs').readFileSync(process.env.EET_PLAYGROUND_CERT_PEM, 'utf8');
-    const privateKeyPem = process.env.EET_PLAYGROUND_KEY_PEM && require('fs').readFileSync(process.env.EET_PLAYGROUND_KEY_PEM, 'utf8');
-    if (!mockUrl || !certificatePem || !privateKeyPem) return; // chybí TEST konfigurace → no-op
-    const duveryhodnaKotvaPath = process.env.EET_TEST_DUVERYHODNA_KOTVA_PEM;
-    const duveryhodneKotvyPem = duveryhodnaKotvaPath ? [require('fs').readFileSync(duveryhodnaKotvaPath, 'utf8')] : [];
 
     const eetCfg = await ziskatEetKonfiguraci(db);
     const { rows: maxRows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_max_pokusu'`);
     const maxPokusu = Number(maxRows[0]?.hodnota) || 10;
-
     const { odeslatIhned } = require('./eet/odesilaci-sluzba');
     const { REZIM } = require('./eet/playground-klient');
-    const vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, {
-      rezim: REZIM.LOCAL_MOCK, mockUrl, certificatePem, privateKeyPem,
-      eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem, maxPokusu
-    });
+
+    // Krok 3e — pokud je na serveru nastaven skutečný produkční certifikát
+    // (EET_CERT_PEM/EET_KEY_PEM), odesílá se OPRAVDU na produkci FS. Jinak
+    // (typicky TEST prostředí, kde tyhle proměnné nikdy nejsou) se chová
+    // přesně jako dřív (Krok 3d) — jen lokální mock, no-op bez TEST konfigurace.
+    const produkcniOpts = ziskatProdukcniEetOpts();
+    let vysledek;
+    if (produkcniOpts) {
+      vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, {
+        rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: true,
+        certificatePem: produkcniOpts.certificatePem, privateKeyPem: produkcniOpts.privateKeyPem,
+        eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem: produkcniOpts.duveryhodneKotvyPem, maxPokusu
+      });
+    } else {
+      const mockUrl = process.env.EET_TEST_MOCK_URL;
+      const certificatePem = process.env.EET_PLAYGROUND_CERT_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_CERT_PEM, 'utf8');
+      const privateKeyPem = process.env.EET_PLAYGROUND_KEY_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_KEY_PEM, 'utf8');
+      if (!mockUrl || !certificatePem || !privateKeyPem) return; // chybí TEST konfigurace → no-op
+      const duveryhodnaKotvaPath = process.env.EET_TEST_DUVERYHODNA_KOTVA_PEM;
+      const duveryhodneKotvyPem = duveryhodnaKotvaPath ? [fs.readFileSync(duveryhodnaKotvaPath, 'utf8')] : [];
+      vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, {
+        rezim: REZIM.LOCAL_MOCK, mockUrl, certificatePem, privateKeyPem,
+        eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem, maxPokusu
+      });
+    }
     console.log(`EET okamžité odeslání (trzba_id=${vysledekZaevidovani.trzba_id}):`, JSON.stringify({ zamceno: vysledek.zamceno, stav: vysledek.stav }));
   } catch (e) {
     console.error(`EET okamžité odeslání selhalo (trzba_id=${vysledekZaevidovani.trzba_id}), platba samotná zůstává zapsaná:`, e.message);
@@ -3049,6 +3086,81 @@ app.delete('/api/admin/nastaveni/:klic', async (req, res) => {
   if (jeEetKlic(req.params.klic)) return res.status(403).json(CHYBA_EET_KLIC_ZAKAZAN);
   try {
     await db.query('DELETE FROM nastaveni WHERE klic = $1', [req.params.klic]);
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// ── Krok 3e: samostatné, úzké EET admin API ──
+// Výslovná výjimka z pravidla výš ("eet_* klíče nelze měnit přes obecný
+// administrační endpoint") — tohle NENÍ obecný endpoint, je to jediné,
+// úzce zaměřené místo pro přepnutí EET, s vlastními kontrolami (nejde
+// aktivovat bez EIČ/certifikátu), ne obecná cesta k libovolné hodnotě.
+app.get('/api/admin/eet/stav', async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT klic, hodnota FROM nastaveni WHERE klic IN ('eet_evidence_zapnuta','eet_odesilani_pozastaveno','eet_aktivovano_od','eet_eic_popl','eet_id_jednotky','eet_id_pokl','eet_max_pokusu')`
+    );
+    const m = {};
+    rows.forEach(r => { m[r.klic] = r.hodnota; });
+
+    const produkcniOpts = ziskatProdukcniEetOpts();
+    let certifikat = null;
+    if (produkcniOpts) {
+      try {
+        const x509 = new crypto.X509Certificate(produkcniOpts.certificatePem);
+        certifikat = { subjekt: x509.subject, platnyOd: x509.validFrom, platnyDo: x509.validTo };
+      } catch (e) {
+        certifikat = { chyba: `Certifikát na serveru je neplatný: ${e.message}` };
+      }
+    }
+
+    const { rows: [pocty] } = await db.query(
+      `SELECT count(*) FILTER (WHERE stav_evidence = 'nova') AS ceka,
+              count(*) FILTER (WHERE stav_evidence = 'chyba') AS chyba,
+              count(*) FILTER (WHERE stav_evidence = 'odeslano') AS odeslano
+       FROM evidovana_trzba`
+    );
+
+    res.json({
+      eicPopl: m.eet_eic_popl || '',
+      idJednotky: m.eet_id_jednotky || '',
+      idPokl: m.eet_id_pokl || '',
+      zapnuta: m.eet_evidence_zapnuta === 'true',
+      pozastaveno: m.eet_odesilani_pozastaveno !== 'false',
+      aktivovanoOd: m.eet_aktivovano_od || '',
+      maxPokusu: Number(m.eet_max_pokusu) || 10,
+      certifikatNaServeru: !!produkcniOpts,
+      certifikat,
+      trzby: { ceka: Number(pocty.ceka), chyba: Number(pocty.chyba), odeslano: Number(pocty.odeslano) }
+    });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+app.post('/api/admin/eet/aktivovat', async (req, res) => {
+  try {
+    const { rows } = await db.query(`SELECT klic, hodnota FROM nastaveni WHERE klic IN ('eet_eic_popl')`);
+    const eicPopl = rows[0]?.hodnota || '';
+    if (!eicPopl) {
+      return res.status(400).json({ chyba: 'Chybí EIČ poplatníka (nastaveni.eet_eic_popl) — aktivace není možná.' });
+    }
+    if (!ziskatProdukcniEetOpts()) {
+      return res.status(400).json({ chyba: 'Na serveru chybí produkční certifikát (EET_CERT_PEM/EET_KEY_PEM) — aktivace není možná.' });
+    }
+    const dnes = new Date().toISOString().slice(0, 10);
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_evidence_zapnuta','true') ON CONFLICT (klic) DO UPDATE SET hodnota = 'true'`);
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_odesilani_pozastaveno','false') ON CONFLICT (klic) DO UPDATE SET hodnota = 'false'`);
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_aktivovano_od',$1) ON CONFLICT (klic) DO UPDATE SET hodnota = $1`, [dnes]);
+    console.log(`EET AKTIVOVÁNO přes admin panel (${dnes}) — od teď se evidují a odesílají skutečné tržby.`);
+    res.json({ ok: true, aktivovanoOd: dnes });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+app.post('/api/admin/eet/pozastavit', async (req, res) => {
+  // Nouzová brzda — jen zastaví ODESÍLÁNÍ, evidence (eet_evidence_zapnuta)
+  // zůstává, jak byla; žádné předpoklady, vždy dostupné.
+  try {
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_odesilani_pozastaveno','true') ON CONFLICT (klic) DO UPDATE SET hodnota = 'true'`);
+    console.log('EET odesílání POZASTAVENO přes admin panel.');
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
@@ -5507,6 +5619,35 @@ app.post('/api/cron/retence', async (req, res) => {
   try {
     const report = await sestavitRetenciReport(db);
     res.json({ ok: true, ...report });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// Krok 3e — dávkový worker pro EET (eet/odesilaci-sluzba.js: zpracovatDavku).
+// Dohání cokoli, co se nestihlo/nepodařilo odeslat OKAMŽITĚ po platbě (např.
+// "nejisté" výsledky po timeoutu, nebo cokoli zamčené předchozím během, co
+// spadlo na výjimce) — stejný pattern jako ostatní /api/cron/* (externí
+// cron-job.org + CRON_KLIC). Bez produkčního certifikátu (TEST, nebo
+// produkce před aktivací) je to bezpečný no-op.
+app.get('/api/cron/eet-odeslat', async (req, res) => {
+  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+    return res.status(401).json({ chyba: 'Neplatný klíč.' });
+  }
+  try {
+    const produkcniOpts = ziskatProdukcniEetOpts();
+    if (!produkcniOpts) {
+      return res.json({ ok: true, zpracovano: 0, info: 'EET_CERT_PEM/EET_KEY_PEM nejsou na serveru nastavené — nic k odeslání.' });
+    }
+    const eetCfg = await ziskatEetKonfiguraci(db);
+    const { rows: maxRows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_max_pokusu'`);
+    const maxPokusu = Number(maxRows[0]?.hodnota) || 10;
+    const { zpracovatDavku } = require('./eet/odesilaci-sluzba');
+    const { REZIM } = require('./eet/playground-klient');
+    const vysledky = await zpracovatDavku(db, {
+      rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: true,
+      certificatePem: produkcniOpts.certificatePem, privateKeyPem: produkcniOpts.privateKeyPem,
+      eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem: produkcniOpts.duveryhodneKotvyPem, maxPokusu
+    }, 20, 'cron-eet-odeslat');
+    res.json({ ok: true, zpracovano: vysledky.length, vysledky: vysledky.map(v => ({ trzbaId: v.trzbaId, stav: v.stav })) });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 

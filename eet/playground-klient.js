@@ -1,4 +1,5 @@
-// HTTP klient pro odeslání podepsané SOAP zprávy — Krok 3c.
+// HTTP klient pro odeslání podepsané SOAP zprávy — Krok 3c, rozšířeno
+// Krokem 3e o skutečné produkční odeslání.
 //
 // VYŘEŠENÍ ROZPORU z předchozí verze tohoto modulu: dřív existovala JEDNA
 // "produkčně vypadající" funkce (odeslatNaPlayground, adresa napevno, ale
@@ -6,26 +7,31 @@
 // nemůže otestovat nic blízkého reálné cestě). To je logická mezera — kód,
 // co by se jednou opravdu použil, zůstával bez jakéhokoli ověření.
 //
-// Řešení: DVA VÝSLOVNĚ POJMENOVANÉ, STEJNĚ DŮLEŽITÉ REŽIMY přes jednu funkci
+// Řešení: TŘI VÝSLOVNĚ POJMENOVANÉ REŽIMY přes jednu funkci
 // `odeslatZpravu(xml, { rezim, ... })`:
-//   - REZIM.LOCAL_MOCK         — jen 127.0.0.1, pro ofline testy (bod 9)
+//   - REZIM.LOCAL_MOCK          — jen 127.0.0.1, pro ofline testy (bod 9)
 //   - REZIM.OFFICIAL_PLAYGROUND — JEN přesná oficiální adresa Playgroundu,
 //     s TLS ověřením, bez přesměrování, adresu nejde zvenčí přepsat
-// Produkční endpoint Finanční správy (https://trzbyeet.gov.cz/...) je
-// explicitně a navždy zakázaný v OBOU režimech — žádná veřejná funkce
-// tohoto modulu ho nemůže zasáhnout, protože žádná z nich nebere URL jako
-// parametr volný k libovolnému nastavení.
+//   - REZIM.OFFICIAL_PRODUCTION — JEN přesná produkční adresa Finanční
+//     správy, stejná TLS přísnost jako Playground, adresu nejde zvenčí
+//     přepsat, A NAVÍC vyžaduje `potvrzenoOdeslaniNaProdukci: true` (ne
+//     jen samotný rezim) — jedna další, nezávislá pojistka proti tomu, aby
+//     se produkce zavolala jen omylem/copy-paste chybou z testovacího kódu.
+// Žádná veřejná funkce tohoto modulu nebere cílovou adresu jako parametr
+// volný k libovolnému nastavení — adresa je u všech tří režimů pevně daná
+// uvnitř modulu.
 const https = require('node:https');
 const { PODKLADY, SOAP_ACTION } = require('./specifikace');
 
-const REZIM = Object.freeze({ LOCAL_MOCK: 'LOCAL_MOCK', OFFICIAL_PLAYGROUND: 'OFFICIAL_PLAYGROUND' });
+const REZIM = Object.freeze({ LOCAL_MOCK: 'LOCAL_MOCK', OFFICIAL_PLAYGROUND: 'OFFICIAL_PLAYGROUND', OFFICIAL_PRODUCTION: 'OFFICIAL_PRODUCTION' });
 
 // Přesná, oficiálně zdokumentovaná adresa (eet_specifikace/MANIFEST.md,
 // EET_pristupove_provozni_informace_playground_1_2.pdf, kap. 2.1).
 const ADRESA_PLAYGROUND = PODKLADY.playground.url;
 // Přesná produkční adresa (EET_pristupove_provozni_informace_produkce_v1_2.pdf,
-// kap. 2.1, staženo a ověřeno 19.11.2026) — NIKDY nepoužitá k odeslání,
-// uvedená tu VÝHRADNĚ jako explicitní položka na seznamu zakázaných adres.
+// kap. 2.1, staženo a ověřeno 19.11.2026). Od Kroku 3e ji SMÍ použít výhradně
+// _odeslatOficialniProdukci níž (stejně pevně zadrátovaná jako adresa
+// Playgroundu) — žádná jiná cesta v tomto modulu k ní nemá přístup.
 const ADRESA_PRODUKCE = 'https://trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4';
 
 if (ADRESA_PLAYGROUND === ADRESA_PRODUKCE) {
@@ -41,38 +47,36 @@ class EetTimeout extends EetSitovaChyba {
 }
 class EetZakazanaAdresa extends Error {}
 
-function overitNeniZakazanaAdresa(urlText) {
-  if (urlText === ADRESA_PRODUKCE) {
-    throw new EetZakazanaAdresa('Odeslání na produkční endpoint Finanční správy je v tomto kroku trvale zakázané.');
-  }
+// "povolenaAdresa" je JEDINÁ adresa na doméně Finanční správy, kterou tahle
+// konkrétní volající funkce směla zacílit (ADRESA_PLAYGROUND pro Playground,
+// ADRESA_PRODUKCE pro produkci, null pro LOCAL_MOCK — tj. žádná adresa na FS
+// doméně není pro mock nikdy v pořádku, i kdyby náhodou sama sobě odpovídala).
+function overitNeniZakazanaAdresa(urlText, povolenaAdresa) {
   let parsed;
   try {
     parsed = new URL(urlText);
   } catch {
     throw new EetZakazanaAdresa(`Neplatná URL: ${urlText}`);
   }
-  if (/(^|\.)trzbyeet\.gov\.cz$/i.test(parsed.hostname) && urlText !== ADRESA_PLAYGROUND) {
-    // Cokoli na doméně Finanční správy, co NENÍ přesně adresa Playgroundu
-    // (tedy i produkce, i jakákoli budoucí jiná subdoména) — zakázáno.
-    throw new EetZakazanaAdresa(`Adresa na doméně Finanční správy, která není přesná adresa Playgroundu: ${urlText}`);
+  if (/(^|\.)trzbyeet\.gov\.cz$/i.test(parsed.hostname) && urlText !== povolenaAdresa) {
+    // Cokoli na doméně Finanční správy, co NENÍ přesně ta jedna adresa
+    // povolená PRO TENTO KONKRÉTNÍ REŽIM — zakázáno (včetně záměny
+    // Playground<->produkce i jakékoli jiné subdomény).
+    throw new EetZakazanaAdresa(`Adresa na doméně Finanční správy, která není přesná povolená adresa pro tento režim: ${urlText}`);
   }
 }
 
-// ── REZIM.OFFICIAL_PLAYGROUND ───────────────────────────────────────────
-// Jediná cesta k reálnému Playgroundu. Adresa NENÍ parametr — je rozebraná
-// z konstanty ADRESA_PLAYGROUND přímo tady, takže volající nemá ŽÁDNOU
-// možnost ji ovlivnit. Používá přímo "https" modul (ne fetch/undici), aby
-// šlo explicitně (ne jen spoléháním na výchozí chování knihovny):
+// ── Sdílená implementace pro OBA "oficiální" režimy (Playground i produkce) ──
+// Adresa je u volajících níž pevně daná konstantou, NIKDY parametrem zvenčí.
+// Používá přímo "https" modul (ne fetch/undici), aby šlo explicitně (ne jen
+// spoléháním na výchozí chování knihovny):
 //   - vynutit ověření TLS certifikátu serveru (rejectUnauthorized: true)
 //   - NIKDY nenásledovat přesměrování — klientský kód přesměrování vůbec
 //     neumí zpracovat, 3xx odpověď je vždy vyhodnocena jako neočekávaná chyba
-async function _odeslatOficialniPlayground(signedSoapXml, { timeoutMs = 15000 } = {}) {
-  overitNeniZakazanaAdresa(ADRESA_PLAYGROUND);
-  const cil = new URL(ADRESA_PLAYGROUND);
+function _odeslatHttps(cil, signedSoapXml, { timeoutMs, popisAdresy }) {
   if (cil.protocol !== 'https:') {
-    // Nedosažitelné (konstanta je pevně https), ale explicitní pojistka —
-    // tenhle klient nikdy nesmí mluvit s Playgroundem přes nešifrované HTTP.
-    throw new EetZakazanaAdresa('Playground musí být vždy adresován přes HTTPS.');
+    // Nedosažitelné (obě konstanty jsou pevně https), ale explicitní pojistka.
+    throw new EetZakazanaAdresa(`${popisAdresy} musí být vždy adresován přes HTTPS.`);
   }
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
     // Nejčastější způsob, jak se v Node.js omylem vypne ověřování TLS
@@ -80,7 +84,7 @@ async function _odeslatOficialniPlayground(signedSoapXml, { timeoutMs = 15000 } 
     // odmítáme pokračovat, místo abychom tiše poslali zprávu bez ověřeného
     // spojení.
     throw new EetZakazanaAdresa(
-      'NODE_TLS_REJECT_UNAUTHORIZED=0 je nastaveno v prostředí — to by vypnulo ověřování TLS certifikátu Playgroundu. Odmítnuto.'
+      `NODE_TLS_REJECT_UNAUTHORIZED=0 je nastaveno v prostředí — to by vypnulo ověřování TLS certifikátu ${popisAdresy}. Odmítnuto.`
     );
   }
 
@@ -118,10 +122,40 @@ async function _odeslatOficialniPlayground(signedSoapXml, { timeoutMs = 15000 } 
     req.on('timeout', () => { req.destroy(new EetTimeout()); });
     req.on('error', (e) => {
       if (e instanceof EetTimeout) return reject(e);
-      reject(new EetSitovaChyba(`Síťová chyba při odesílání na Playground: ${e.message}`));
+      reject(new EetSitovaChyba(`Síťová chyba při odesílání na ${popisAdresy}: ${e.message}`));
     });
     req.end(signedSoapXml);
   });
+}
+
+// ── REZIM.OFFICIAL_PLAYGROUND ───────────────────────────────────────────
+// Jediná cesta k reálnému Playgroundu. Adresa NENÍ parametr — je rozebraná
+// z konstanty ADRESA_PLAYGROUND přímo tady, takže volající nemá ŽÁDNOU
+// možnost ji ovlivnit.
+async function _odeslatOficialniPlayground(signedSoapXml, { timeoutMs = 15000 } = {}) {
+  overitNeniZakazanaAdresa(ADRESA_PLAYGROUND, ADRESA_PLAYGROUND);
+  const cil = new URL(ADRESA_PLAYGROUND);
+  return _odeslatHttps(cil, signedSoapXml, { timeoutMs, popisAdresy: 'Playground' });
+}
+
+// ── REZIM.OFFICIAL_PRODUCTION (Krok 3e) ─────────────────────────────────
+// Jediná cesta ke SKUTEČNÉ produkci Finanční správy. Adresa NENÍ parametr
+// — je rozebraná z konstanty ADRESA_PRODUKCE přímo tady, takže volající
+// nemá ŽÁDNOU možnost ji ovlivnit. Navíc (na rozdíl od Playgroundu)
+// vyžaduje, aby volající poslal `potvrzenoOdeslaniNaProdukci: true` —
+// samotná hodnota `rezim: REZIM.OFFICIAL_PRODUCTION` NESTAČÍ. Důvod: tohle
+// je JEDINÉ místo v celém projektu, které umí odeslat skutečnou daňovou
+// evidenci — další, nezávislá pojistka proti omylu/copy-paste z testu.
+async function _odeslatOficialniProdukci(signedSoapXml, { timeoutMs = 15000, potvrzenoOdeslaniNaProdukci } = {}) {
+  if (potvrzenoOdeslaniNaProdukci !== true) {
+    throw new Error(
+      'REZIM.OFFICIAL_PRODUCTION vyžaduje explicitně "potvrzenoOdeslaniNaProdukci: true" — samotný rezim nestačí ' +
+      '(záměrná druhá, nezávislá pojistka proti omylem odeslané zprávě na skutečnou produkci).'
+    );
+  }
+  overitNeniZakazanaAdresa(ADRESA_PRODUKCE, ADRESA_PRODUKCE);
+  const cil = new URL(ADRESA_PRODUKCE);
+  return _odeslatHttps(cil, signedSoapXml, { timeoutMs, popisAdresy: 'produkce Finanční správy' });
 }
 
 // ── REZIM.LOCAL_MOCK ─────────────────────────────────────────────────────
@@ -145,7 +179,7 @@ async function _odeslatLokalniMock(signedSoapXml, mockUrl, { timeoutMs = 15000 }
       `Pro Playground použijte rezim: REZIM.OFFICIAL_PLAYGROUND.`
     );
   }
-  overitNeniZakazanaAdresa(mockUrl);
+  overitNeniZakazanaAdresa(mockUrl, null);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -169,9 +203,12 @@ async function _odeslatLokalniMock(signedSoapXml, mockUrl, { timeoutMs = 15000 }
 // Jediný veřejný vstupní bod. "rezim" je POVINNÝ a musí být jedna z hodnot
 // REZIM — žádná výchozí hodnota, aby nikdy nedošlo k nechtěnému odeslání na
 // Playground jen proto, že se zapomněl parametr.
-async function odeslatZpravu(signedSoapXml, { rezim, mockUrl, timeoutMs = 15000 } = {}) {
+async function odeslatZpravu(signedSoapXml, { rezim, mockUrl, timeoutMs = 15000, potvrzenoOdeslaniNaProdukci } = {}) {
   if (rezim === REZIM.OFFICIAL_PLAYGROUND) {
     return _odeslatOficialniPlayground(signedSoapXml, { timeoutMs });
+  }
+  if (rezim === REZIM.OFFICIAL_PRODUCTION) {
+    return _odeslatOficialniProdukci(signedSoapXml, { timeoutMs, potvrzenoOdeslaniNaProdukci });
   }
   if (rezim === REZIM.LOCAL_MOCK) {
     if (!mockUrl) throw new Error('REZIM.LOCAL_MOCK vyžaduje mockUrl.');

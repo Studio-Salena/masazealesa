@@ -66,27 +66,33 @@ async function main() {
     console.log('OK — 2) REZIM.LOCAL_MOCK odmítne jakoukoli neloopback adresu (Playground, produkci, cokoli jiného)');
   }
 
-  // 3) REZIM.OFFICIAL_PLAYGROUND: adresa NENÍ parametr — žádný způsob, jak ji
-  //    zvenčí přepsat. Ověřujeme, že funkce nebere a nepoužije žádnou
+  // 3) REZIM.OFFICIAL_PLAYGROUND a REZIM.OFFICIAL_PRODUCTION: adresa NENÍ
+  //    parametr u ŽÁDNÉHO z obou — žádný způsob, jak ji zvenčí přepsat.
+  //    Ověřujeme, že ani jedna funkce nebere a nepoužije žádnou
   //    "url"/"mockUrl" hodnotu, kdyby ji volající (omylem) poslal.
   {
-    // Projekce: i kdyby volající poslal mockUrl mířící jinam, v režimu
-    // OFFICIAL_PLAYGROUND se prostě ignoruje — adresa je vždy ADRESA_PLAYGROUND.
-    // Tohle NEVOLÁME doopravdy (bod 7 zadání — žádné skutečné odeslání), jen
-    // ověřujeme staticky zdrojový kód modulu, že _odeslatOficialniPlayground
-    // nikdy nečte žádný parametr typu "url"/"adresa"/"mockUrl".
+    // Projekce: i kdyby volající poslal mockUrl mířící jinam, v obou
+    // "oficiálních" režimech se prostě ignoruje — adresa je vždy jen ta
+    // pevná konstanta modulu. Tohle NEVOLÁME doopravdy (bod 7 zadání —
+    // žádné skutečné odeslání), jen ověřujeme staticky zdrojový kód
+    // modulu, že obě funkce nikdy nečtou žádný parametr typu
+    // "url"/"adresa"/"mockUrl".
     const fs = require('node:fs');
     const zdrojovyKod = fs.readFileSync(require.resolve('../eet/playground-klient'), 'utf8');
-    const telo = zdrojovyKod.match(/async function _odeslatOficialniPlayground\(([^)]*)\)/)[1];
-    assert.ok(!/url|adresa|mockUrl/i.test(telo), `_odeslatOficialniPlayground nesmí mít parametr pro cílovou adresu, má: "${telo}"`);
-    console.log('OK — 3) REZIM.OFFICIAL_PLAYGROUND nemá žádný parametr pro cílovou adresu (statická kontrola signatury funkce)');
+    const teloPlayground = zdrojovyKod.match(/async function _odeslatOficialniPlayground\(([^)]*)\)/)[1];
+    assert.ok(!/url|adresa|mockUrl/i.test(teloPlayground), `_odeslatOficialniPlayground nesmí mít parametr pro cílovou adresu, má: "${teloPlayground}"`);
+    const teloProdukce = zdrojovyKod.match(/async function _odeslatOficialniProdukci\(([^)]*)\)/)[1];
+    assert.ok(!/url|adresa|mockUrl/i.test(teloProdukce), `_odeslatOficialniProdukci nesmí mít parametr pro cílovou adresu, má: "${teloProdukce}"`);
+    console.log('OK — 3) REZIM.OFFICIAL_PLAYGROUND i REZIM.OFFICIAL_PRODUCTION nemají žádný parametr pro cílovou adresu (statická kontrola signatury funkcí)');
   }
 
-  // 4) Produkční endpoint je zakázaný explicitně, jmenovitě, ne jen "protože
-  //    není v allowlistu" — i přesná produkční URL je vždy odmítnuta.
+  // 4) Produkční endpoint je v LOCAL_MOCK zakázaný explicitně, jmenovitě,
+  //    ne jen "protože není v allowlistu" — i přesná produkční URL je jako
+  //    MOCK cíl vždy odmítnuta (jediná legitimní cesta k ní je samostatný
+  //    REZIM.OFFICIAL_PRODUCTION, testovaný v bloku 13 níž).
   {
     await assert.rejects(() => odeslatZpravu('<x/>', { rezim: REZIM.LOCAL_MOCK, mockUrl: ADRESA_PRODUKCE }), EetZakazanaAdresa);
-    console.log('OK — 4) produkční endpoint Finanční správy je výslovně a jmenovitě zakázaný');
+    console.log('OK — 4) produkční endpoint Finanční správy je jako cíl pro LOCAL_MOCK výslovně a jmenovitě zakázaný');
   }
 
   const mock = await spustitMockEetServer();
@@ -183,6 +189,37 @@ async function main() {
   } finally {
     await mock.zastavit();
     console.log('(mock EET server zastaven)');
+  }
+
+  // 13) REZIM.OFFICIAL_PRODUCTION (Krok 3e) — POZOR: tenhle blok NIKDY
+  //     doopravdy nezavolá produkci FS, jen ověřuje pojistky KOLEM ní.
+  {
+    // 13a) Bez výslovného "potvrzenoOdeslaniNaProdukci: true" se odmítne
+    //      ještě PŘED jakýmkoli pokusem o síťové spojení — samotný rezim
+    //      nestačí.
+    await assert.rejects(
+      () => odeslatZpravu('<x/>', { rezim: REZIM.OFFICIAL_PRODUCTION }),
+      /potvrzenoOdeslaniNaProdukci/,
+      'REZIM.OFFICIAL_PRODUCTION bez potvrzenoOdeslaniNaProdukci musí být odmítnuto'
+    );
+    await assert.rejects(
+      () => odeslatZpravu('<x/>', { rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: false }),
+      /potvrzenoOdeslaniNaProdukci/,
+      'REZIM.OFFICIAL_PRODUCTION s potvrzenoOdeslaniNaProdukci:false musí být odmítnuto (jen přesně true platí)'
+    );
+    await assert.rejects(
+      () => odeslatZpravu('<x/>', { rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: 'true' }),
+      /potvrzenoOdeslaniNaProdukci/,
+      'REZIM.OFFICIAL_PRODUCTION se string "true" (ne boolean) musí být odmítnuto'
+    );
+    console.log('OK — 13a) REZIM.OFFICIAL_PRODUCTION bez přesně "potvrzenoOdeslaniNaProdukci: true" se vždy odmítne před síťovým voláním');
+
+    // 13b) REZIM.OFFICIAL_PRODUCTION je odlišná hodnota od obou ostatních
+    //      režimů (žádná náhodná shoda stringů při budoucím refaktoringu).
+    assert.ok(REZIM.OFFICIAL_PRODUCTION);
+    assert.notEqual(REZIM.OFFICIAL_PRODUCTION, REZIM.OFFICIAL_PLAYGROUND);
+    assert.notEqual(REZIM.OFFICIAL_PRODUCTION, REZIM.LOCAL_MOCK);
+    console.log('OK — 13b) REZIM.OFFICIAL_PRODUCTION je odlišná hodnota od REZIM.OFFICIAL_PLAYGROUND i REZIM.LOCAL_MOCK');
   }
 
   console.log('\n✅ VŠECHNY TESTY TESTOVACÍHO KLIENTA PROŠLY');

@@ -404,6 +404,7 @@ tr:hover td{background:var(--cream)}
         <button type="button" class="nav-item nav-subitem" onclick="showPage('ucetnictvi',this)" title="Účetnictví"><span class="icon">📈</span><span class="nav-text"> Účetnictví</span></button>
         <button type="button" class="nav-item nav-subitem" onclick="showPage('statistiky',this)" title="Statistiky"><span class="icon">📊</span><span class="nav-text"> Statistiky</span></button>
         <button type="button" class="nav-item nav-subitem" onclick="showPage('cenik',this)" title="Ceník"><span class="icon">💰</span><span class="nav-text"> Ceník</span></button>
+        <button type="button" class="nav-item nav-subitem" onclick="showPage('eet',this)" title="EET"><span class="icon">🧾</span><span class="nav-text"> EET</span></button>
       </div>
     </div>
 
@@ -1105,6 +1106,14 @@ tr:hover td{background:var(--cream)}
           <p style="font-size:0.85rem;color:var(--text-light);margin:0 0 12px">Vytiskne vzorovou účtenku se smyšlenými údaji — pro vyzkoušení nebo doladění tiskárny (sytost, délka papíru...), bez nutnosti dělat skutečný prodej.</p>
           <button class="btn btn-outline btn-sm" onclick="otevritUctenkuTest()">🧾 Testovací účtenka</button>
         </div>
+      </div>
+    </div>
+
+    <div class="page" id="page-eet">
+      <div class="page-header"><div class="page-title">🧾 EET</div></div>
+      <div class="table-wrap">
+        <div class="table-header"><h3>Stav evidence tržeb</h3></div>
+        <div style="padding:16px" id="eetStavObsah">Načítám…</div>
       </div>
     </div>
 
@@ -1885,6 +1894,7 @@ function showPage(name, el) {
   if (name === 'statistiky') loadStatistiky();
   if (name === 'retence') loadRetenceNastaveni();
   if (name === 'profil-salonu') loadProfilSalonu();
+  if (name === 'eet') loadEet();
   document.getElementById('sidebar').classList.remove('open');
 }
 
@@ -2478,6 +2488,89 @@ async function ulozitVsechnyDny() {
     zprava.style.color = '#b8402a'; zprava.textContent = e.message || 'Uložení se nepodařilo, zkuste to prosím znovu.';
   } finally {
     btn.disabled = false;
+  }
+}
+
+// ── EET (Krok 3e) ──
+async function loadEet() {
+  const el = document.getElementById('eetStavObsah');
+  el.innerHTML = 'Načítám…';
+  try {
+    const stav = await adminFetch(API + '/admin/eet/stav').then(r => r.json());
+    el.innerHTML = vykreslitEetStav(stav);
+  } catch (e) {
+    el.innerHTML = '<span style="color:#c0392b">Načtení stavu EET se nepodařilo.</span>';
+  }
+}
+function vykreslitEetStav(s) {
+  const aktivni = s.zapnuta && !s.pozastaveno;
+  const stavBadge = aktivni
+    ? '<span style="color:#3a7a4a;font-weight:600">● Aktivní — tržby se odesílají</span>'
+    : s.zapnuta
+      ? '<span style="color:var(--text-warning,#a66300);font-weight:600">⏸️ Evidence zapnutá, odesílání pozastaveno</span>'
+      : '<span style="color:var(--text-light)">○ Vypnuté</span>';
+
+  let certRadek;
+  if (!s.certifikatNaServeru) {
+    certRadek = '<span style="color:#c0392b">❌ Na serveru chybí certifikát (EET_CERT_PEM/EET_KEY_PEM na Renderu)</span>';
+  } else if (s.certifikat && s.certifikat.chyba) {
+    certRadek = `<span style="color:#c0392b">❌ ${escapeHtml(s.certifikat.chyba)}</span>`;
+  } else if (s.certifikat) {
+    const platnyDo = new Date(s.certifikat.platnyDo);
+    const zbyvaDny = Math.round((platnyDo - new Date()) / 86400000);
+    const brzyVyprsi = zbyvaDny <= 30;
+    certRadek = `✅ Certifikát je na serveru nahraný, platný do <strong>${platnyDo.toLocaleDateString('cs-CZ')}</strong>` +
+      (brzyVyprsi ? ` <span style="color:var(--text-warning,#a66300)">⚠️ vyprší za ${zbyvaDny} dní, bude potřeba obnovit</span>` : '');
+  }
+
+  const eicRadek = s.eicPopl
+    ? `✅ EIČ poplatníka: <strong>${escapeHtml(s.eicPopl)}</strong>`
+    : '<span style="color:#c0392b">❌ Chybí EIČ poplatníka</span>';
+
+  const muzeAktivovat = !!s.eicPopl && s.certifikatNaServeru;
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:10px;font-size:0.9rem;max-width:560px">
+      <div>${stavBadge}</div>
+      <div>${eicRadek}</div>
+      <div>${certRadek}</div>
+      ${s.aktivovanoOd ? `<div style="color:var(--text-light);font-size:0.82rem">Aktivováno od: ${escapeHtml(s.aktivovanoOd)}</div>` : ''}
+    </div>
+    <div style="display:flex;gap:18px;margin:18px 0;flex-wrap:wrap">
+      <div><div class="stat-value">${s.trzby.ceka}</div><div style="font-size:0.78rem;color:var(--text-light)">Čeká na odeslání</div></div>
+      <div><div class="stat-value" style="${s.trzby.chyba > 0 ? 'color:#c0392b' : ''}">${s.trzby.chyba}</div><div style="font-size:0.78rem;color:var(--text-light)">Chyba (nutný zásah)</div></div>
+      <div><div class="stat-value">${s.trzby.odeslano}</div><div style="font-size:0.78rem;color:var(--text-light)">Odesláno</div></div>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      ${aktivni
+        ? `<button class="btn btn-outline btn-sm" onclick="pozastavitEet()">⏸️ Pozastavit odesílání</button>`
+        : `<button class="btn btn-green btn-sm" ${muzeAktivovat ? '' : 'disabled title="Chybí EIČ a/nebo certifikát na serveru"'} onclick="aktivovatEet()">✅ Aktivovat EET</button>`
+      }
+      <button class="btn btn-outline btn-sm" onclick="loadEet()">🔄 Obnovit</button>
+    </div>
+    <p style="font-size:0.78rem;color:var(--text-light);margin-top:14px">Aktivací se od teď budou evidovat a odesílat SKUTEČNÉ tržby na finanční správu — nejde o testovací režim.</p>`;
+}
+async function aktivovatEet() {
+  if (!confirm('Opravdu aktivovat EET? Od teď se budou evidovat a odesílat SKUTEČNÉ tržby na finanční správu, ne testovací.')) return;
+  try {
+    const res = await adminFetch(API + '/admin/eet/aktivovat', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.chyba || 'Aktivace se nepodařila.');
+    alert('EET aktivováno.');
+    loadEet();
+  } catch (e) {
+    alert(e.message || 'Aktivace se nepodařila.');
+  }
+}
+async function pozastavitEet() {
+  if (!confirm('Pozastavit odesílání EET? Evidence tržeb poběží dál, jen se nic nebude odesílat na finanční správu, dokud to znovu nezapneš.')) return;
+  try {
+    const res = await adminFetch(API + '/admin/eet/pozastavit', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.chyba || 'Pozastavení se nepodařilo.');
+    loadEet();
+  } catch (e) {
+    alert(e.message || 'Pozastavení se nepodařilo.');
   }
 }
 
