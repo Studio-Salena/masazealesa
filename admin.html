@@ -2527,7 +2527,8 @@ function vykreslitEetStav(s) {
     ? `✅ EIČ poplatníka: <strong>${escapeHtml(s.eicPopl)}</strong>`
     : '<span style="color:#c0392b">❌ Chybí EIČ poplatníka</span>';
 
-  const muzeAktivovat = !!s.eicPopl && s.certifikatNaServeru;
+  const zakladniUdajeOk = !!s.idJednotky && !!s.idPokl;
+  const muzeAktivovat = !!s.eicPopl && s.certifikatNaServeru && zakladniUdajeOk;
 
   return `
     <div style="display:flex;flex-direction:column;gap:10px;font-size:0.9rem;max-width:560px">
@@ -2535,6 +2536,23 @@ function vykreslitEetStav(s) {
       <div>${eicRadek}</div>
       <div>${certRadek}</div>
       ${s.aktivovanoOd ? `<div style="color:var(--text-light);font-size:0.82rem">Aktivováno od: ${escapeHtml(s.aktivovanoOd)}</div>` : ''}
+    </div>
+
+    <div style="margin-top:18px;padding:14px;background:var(--cream,#faf6f0);border-radius:8px;max-width:420px">
+      <h4 style="margin:0 0 10px;font-size:0.9rem;color:var(--brown)">Číslo provozovny a pokladny</h4>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <div>
+          <label style="font-size:0.78rem;color:var(--text-light);display:block;margin-bottom:3px">Číslo provozovny</label>
+          <input type="text" id="eetIdJednotky" value="${escapeHtml(s.idJednotky || '')}" placeholder="např. 123" style="border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px;width:120px">
+        </div>
+        <div>
+          <label style="font-size:0.78rem;color:var(--text-light);display:block;margin-bottom:3px">Označení pokladny</label>
+          <input type="text" id="eetIdPokl" value="${escapeHtml(s.idPokl || '')}" placeholder="např. RECEPCE" style="border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px;width:150px">
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="ulozitEetZakladniUdaje()">💾 Uložit</button>
+      </div>
+      <p style="font-size:0.76rem;color:var(--text-light);margin:8px 0 0">Číslo provozovny přidělila finanční správa při registraci (najdeš v Moje daně). Označení pokladny si volíš sama — libovolný krátký text.</p>
+      <div id="eetZakladniUdajeZprava" style="font-size:0.8rem;margin-top:6px"></div>
     </div>
     <div style="display:flex;gap:18px;margin:18px 0;flex-wrap:wrap">
       <div><div class="stat-value">${s.trzby.ceka}</div><div style="font-size:0.78rem;color:var(--text-light)">Čeká na odeslání</div></div>
@@ -2544,11 +2562,26 @@ function vykreslitEetStav(s) {
     <div style="display:flex;gap:10px;flex-wrap:wrap">
       ${aktivni
         ? `<button class="btn btn-outline btn-sm" onclick="pozastavitEet()">⏸️ Pozastavit odesílání</button>`
-        : `<button class="btn btn-green btn-sm" ${muzeAktivovat ? '' : 'disabled title="Chybí EIČ a/nebo certifikát na serveru"'} onclick="aktivovatEet()">✅ Aktivovat EET</button>`
+        : `<button class="btn btn-green btn-sm" ${muzeAktivovat ? '' : 'disabled title="Chybí EIČ, číslo provozovny/pokladny a/nebo certifikát na serveru"'} onclick="aktivovatEet()">✅ Aktivovat EET</button>`
       }
       <button class="btn btn-outline btn-sm" onclick="loadEet()">🔄 Obnovit</button>
     </div>
     <p style="font-size:0.78rem;color:var(--text-light);margin-top:14px">Aktivací se od teď budou evidovat a odesílat SKUTEČNÉ tržby na finanční správu — nejde o testovací režim.</p>`;
+}
+async function ulozitEetZakladniUdaje() {
+  const idJednotky = document.getElementById('eetIdJednotky').value.trim();
+  const idPokl = document.getElementById('eetIdPokl').value.trim();
+  const zprava = document.getElementById('eetZakladniUdajeZprava');
+  zprava.style.color = 'var(--text-light)'; zprava.textContent = 'Ukládám…';
+  try {
+    const res = await adminFetch(API + '/admin/eet/zakladni-udaje', { method: 'POST', body: JSON.stringify({ idJednotky, idPokl }) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.chyba || 'Uložení se nepodařilo.');
+    zprava.style.color = '#3a7a4a'; zprava.textContent = 'Uloženo ✓';
+    loadEet();
+  } catch (e) {
+    zprava.style.color = '#c0392b'; zprava.textContent = e.message || 'Uložení se nepodařilo.';
+  }
 }
 async function aktivovatEet() {
   if (!confirm('Opravdu aktivovat EET? Od teď se budou evidovat a odesílat SKUTEČNÉ tržby na finanční správu, ne testovací.')) return;

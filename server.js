@@ -3138,10 +3138,21 @@ app.get('/api/admin/eet/stav', async (req, res) => {
 
 app.post('/api/admin/eet/aktivovat', async (req, res) => {
   try {
-    const { rows } = await db.query(`SELECT klic, hodnota FROM nastaveni WHERE klic IN ('eet_eic_popl')`);
-    const eicPopl = rows[0]?.hodnota || '';
+    const { rows } = await db.query(`SELECT klic, hodnota FROM nastaveni WHERE klic IN ('eet_eic_popl','eet_id_jednotky','eet_id_pokl')`);
+    const m = {};
+    rows.forEach(r => { m[r.klic] = r.hodnota; });
+    const eicPopl = m.eet_eic_popl || '';
+    const idJednotky = m.eet_id_jednotky || '';
+    const idPokl = m.eet_id_pokl || '';
+    const { MASKY } = require('./eet/xml-zprava');
     if (!eicPopl) {
       return res.status(400).json({ chyba: 'Chybí EIČ poplatníka (nastaveni.eet_eic_popl) — aktivace není možná.' });
+    }
+    if (!idJednotky || !MASKY.idJednotky.test(idJednotky)) {
+      return res.status(400).json({ chyba: `Chybí nebo neplatné číslo provozovny (nastaveni.eet_id_jednotky) — musí to být jen číslice, nezačínající nulou. Aktuální hodnota: "${idJednotky}".` });
+    }
+    if (!idPokl || !MASKY.retezec20.test(idPokl)) {
+      return res.status(400).json({ chyba: `Chybí nebo neplatné označení pokladny (nastaveni.eet_id_pokl) — max. 20 znaků (písmena/číslice/".,:;/#-_ "). Aktuální hodnota: "${idPokl}".` });
     }
     if (!ziskatProdukcniEetOpts()) {
       return res.status(400).json({ chyba: 'Na serveru chybí produkční certifikát (EET_CERT_PEM/EET_KEY_PEM) — aktivace není možná.' });
@@ -3152,6 +3163,28 @@ app.post('/api/admin/eet/aktivovat', async (req, res) => {
     await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_aktivovano_od',$1) ON CONFLICT (klic) DO UPDATE SET hodnota = $1`, [dnes]);
     console.log(`EET AKTIVOVÁNO přes admin panel (${dnes}) — od teď se evidují a odesílají skutečné tržby.`);
     res.json({ ok: true, aktivovanoOd: dnes });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// Nastaví číslo provozovny (id_jednotky, přiděluje finanční správa při
+// registraci provozovny) a označení pokladny (id_pokl, volí si poplatník
+// sám, libovolný řetězec dle masky) — stejná sada, co EIČ, ale ty se
+// nastavovaly jen přímým zásahem do DB. Validuje stejnými maskami, jaké
+// pak skutečně kontroluje sestavitXmlTrzby (eet/xml-zprava.js), aby
+// neplatná hodnota nemohla projít až do první skutečné zprávy.
+app.post('/api/admin/eet/zakladni-udaje', async (req, res) => {
+  try {
+    const { idJednotky, idPokl } = req.body || {};
+    const { MASKY } = require('./eet/xml-zprava');
+    if (!idJednotky || !MASKY.idJednotky.test(String(idJednotky))) {
+      return res.status(400).json({ chyba: 'Číslo provozovny musí být jen číslice, nezačínající nulou (např. "123").' });
+    }
+    if (!idPokl || !MASKY.retezec20.test(String(idPokl))) {
+      return res.status(400).json({ chyba: 'Označení pokladny smí mít max. 20 znaků (písmena, číslice, ".,:;/#-_ ").' });
+    }
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_id_jednotky',$1) ON CONFLICT (klic) DO UPDATE SET hodnota = $1`, [String(idJednotky)]);
+    await db.query(`INSERT INTO nastaveni (klic, hodnota) VALUES ('eet_id_pokl',$1) ON CONFLICT (klic) DO UPDATE SET hodnota = $1`, [String(idPokl)]);
+    res.json({ ok: true });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 
