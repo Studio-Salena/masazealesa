@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const PDFDocument = require('pdfkit');
+const QRCode = require('qrcode');
 const { Pool, types } = require('pg');
 const { synchronizovatKalendar, odstranitUdalost, diagnostika: diagnostikaKalendare } = require('./google-kalendar');
 
@@ -1204,12 +1205,37 @@ function odeslatUctenkuEmailem({ email, jmeno, polozky, castka, zpusobPlatby, ci
   odeslatEmail(email, 'Účtenka – Masáže Alesa', emailSablona(telo)).catch(() => {});
 }
 
+// Stejný bankovní účet a stejná pravidla očištění textu pro SPAYD (QR platba)
+// jako u klientských pkOcistitProSpayd (index.html) / uctenkaOcistitProSpayd
+// (admin.html) — diakritika ani znaky * a + v SPAYD poli MSG nejsou povolené.
+const QR_UCET_IBAN = 'CZ6708000000003181537133';
+const QR_UCET_ZOBRAZENI = '3181537133/0800';
+function ocistitProSpayd(text) {
+  return (text || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[*+]/g, ' ')
+    .trim();
+}
+// PNG (data URL) s QR kódem k platbě na dálku — pro vložení do e-mailu jako
+// <img src="...">. Nikdy nevyhazuje výjimku, jen vrátí null (e-mail se pak
+// pošle bez obrázku, číslo účtu zůstává v textu vedle).
+async function vytvoritSpaydQrDataUrl(castka, zprava) {
+  const spayd = 'SPD*1.0*ACC:' + QR_UCET_IBAN + '*AM:' + Number(castka).toFixed(2) + '*CC:CZK*MSG:' + ocistitProSpayd(zprava).slice(0, 60);
+  try {
+    return await QRCode.toDataURL(spayd, { margin: 2, width: 240 });
+  } catch (e) {
+    console.error('Generování QR kódu pro platbu poukazu selhalo:', e.message);
+    return null;
+  }
+}
+
 // Potvrzení přijaté žádosti o poukaz (PATCH /admin/poukazy/zadosti/:id/stav,
 // stav='vyrizena') — poukaz v tomhle okamžiku ještě NENÍ zaplacený
-// (stav_uhrady='nezaplaceno', platí se až při vyzvednutí), proto jde o
-// samostatný e-mail, ne o odeslatUctenkuEmailem výš (ta je jen pro skutečně
-// právě přijatou platbu). Fire and forget — stejný princip jako výš.
-function odeslatPotvrzeniZadostiEmailem(poukaz) {
+// (stav_uhrady='nezaplaceno', platí se buď osobně při vyzvednutí, nebo na
+// dálku podle zpusobPlatby ze žádosti), proto jde o samostatný e-mail, ne o
+// odeslatUctenkuEmailem výš (ta je jen pro skutečně právě přijatou platbu).
+// Fire and forget — stejný princip jako výš (viz volání níž s .catch()).
+async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby) {
   if (!poukaz.kupujici_email) return;
   const prijmeni = ziskatPrijmeni(poukaz.kupujici_jmeno);
   const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
@@ -1219,10 +1245,20 @@ function odeslatPotvrzeniZadostiEmailem(poukaz) {
   const vyzvednutiRadek = poukaz.vyzvednuti_termin
     ? `<p>Napsala jste, že si ho přejete vyzvednout <strong>${new Date(poukaz.vyzvednuti_termin).toLocaleDateString('cs-CZ')}</strong> — pokud by se to změnilo, napište nebo zavolejte.</p>`
     : '';
+
+  let platebniRadek = '<p>Platbu provedete osobně při vyzvednutí v salonu (hotově nebo QR kódem).</p>';
+  if (zpusobPlatby === 'qr' || zpusobPlatby === 'prevodem') {
+    const castka = Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0);
+    const qrDataUrl = await vytvoritSpaydQrDataUrl(castka, 'Darkovy poukaz ' + (poukaz.kupujici_jmeno || ''));
+    platebniRadek = `<p>Platbu můžete provést i na dálku — naskenujte QR kód v bankovní aplikaci, nebo zadejte platbu ručně na účet <strong>${QR_UCET_ZOBRAZENI}</strong>, částka <strong>${Number(castka).toLocaleString('cs-CZ')} Kč</strong>.</p>` +
+      (qrDataUrl ? `<p><img src="${qrDataUrl}" alt="QR kód k platbě" width="200" height="200" style="display:block;margin:10px 0"></p>` : '') +
+      '<p>Jakmile platbu přijmeme, dáme vědět a poukaz bude připraven k vyzvednutí.</p>';
+  }
+
   const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
     <p>Vaši žádost o dárkový poukaz ${popisPredmetu}${poukaz.pro_koho ? ' pro ' + poukaz.pro_koho : ''} jsem přijala.</p>
     ${vyzvednutiRadek}
-    <p>Platbu provedete osobně při vyzvednutí v salonu (hotově nebo QR kódem).</p>
+    ${platebniRadek}
     <p style="font-size:0.85rem;color:#777">Alena Hasalová · Masáže Alesa · Včelín 1211, 768 24 Hulín · IČO: 03237885</p>
     <p>S pozdravem,<br><strong>Alena Hasalová</strong><br>Masáže Alesa</p>`;
   odeslatEmail(poukaz.kupujici_email, 'Vaše žádost o dárkový poukaz byla přijata – Masáže Alesa', emailSablona(telo)).catch(() => {});
@@ -1652,10 +1688,8 @@ app.post('/api/poukazy/zadost', async (req, res) => {
   ) {
     return res.status(400).json({ chyba: 'Některé z vyplněných polí je příliš dlouhé.' });
   }
-  // Online platba (QR/převodem) je dočasně zablokovaná — poukaz jde koupit jen
-  // s platbou při převzetí osobně v salonu.
-  if (zpusob_platby !== 'pri_prevzeti') {
-    return res.status(400).json({ chyba: 'Online platba je momentálně nedostupná — poukaz je možné koupit jen s platbou při převzetí v salonu.' });
+  if (!['qr', 'prevodem', 'pri_prevzeti'].includes(zpusob_platby)) {
+    return res.status(400).json({ chyba: 'Vyberte prosím způsob platby.' });
   }
   // Akce „Stromeček“ — žádost i záznam o využití slevy v jedné transakci
   const promoKod = normalizovatPromoKod(promo_kod);
@@ -3926,11 +3960,11 @@ app.patch('/api/admin/poukazy/zadosti/:id/stav', async (req, res) => {
       const klientkaId = await najitNeboVytvoritKlientku(client, { jmeno: zadost.kupujici_jmeno, telefon: zadost.kupujici_telefon, email: zadost.kupujici_email });
       // Žádost z webu je vždy skutečný prodej (nikdy dar/tombola — ty se
       // zadávají jen přímo v administraci), proto natvrdo ucel='prodej'.
-      // Etapa 2 — "Vyřídit" v salonu NEZNAMENÁ "zaplaceno": zákaznice platí až
-      // při vyzvednutí. zadost.zpusob_platby je dnes vždy jen 'pri_prevzeti'
-      // (web žádný jiný způsob nenabízí) — to NENÍ skutečná platební metoda,
-      // proto se sem už nepropisuje. Poukaz vzniká jako stav_uhrady='nezaplaceno'
-      // a skutečnou platbu až zaznamená samostatná akce "Potvrdit platbu".
+      // Etapa 2 — "Vyřídit" NEZNAMENÁ "zaplaceno", i když zadost.zpusob_platby
+      // je 'qr'/'prevodem' (platba na dálku) — jde jen o PŘISLÍBENÝ způsob,
+      // skutečné přijetí peněz se nijak automaticky neověřuje. Poukaz vzniká
+      // vždy jako stav_uhrady='nezaplaceno' a skutečnou platbu až zaznamená
+      // samostatná akce "Potvrdit platbu", stejně jako u 'pri_prevzeti'.
       const poukaz = await vytvoritPoukaz(client, {
         hodnota: zadost.hodnota, platnostMesicu: zadost.platnost_mesicu || 6, zakoupenoKde: 'web',
         kupujiciJmeno: zadost.kupujici_jmeno, kupujiciEmail: zadost.kupujici_email, kupujiciTelefon: zadost.kupujici_telefon,
@@ -3940,7 +3974,7 @@ app.patch('/api/admin/poukazy/zadosti/:id/stav', async (req, res) => {
       });
       await client.query('COMMIT');
       res.json({ ok: true, poukaz });
-      odeslatPotvrzeniZadostiEmailem(poukaz);
+      odeslatPotvrzeniZadostiEmailem(poukaz, zadost.zpusob_platby).catch(e => console.error('odeslatPotvrzeniZadostiEmailem selhalo:', e));
       return;
     }
     await client.query('COMMIT');
