@@ -1208,8 +1208,8 @@ function odeslatUctenkuEmailem({ email, jmeno, polozky, castka, zpusobPlatby, ci
 // Stejný bankovní účet a stejná pravidla očištění textu pro SPAYD (QR platba)
 // jako u klientských pkOcistitProSpayd (index.html) / uctenkaOcistitProSpayd
 // (admin.html) — diakritika ani znaky * a + v SPAYD poli MSG nejsou povolené.
-const QR_UCET_IBAN = 'CZ6708000000003181537133';
-const QR_UCET_ZOBRAZENI = '3181537133/0800';
+const QR_UCET_IBAN = 'CZ7420100000002403640909';
+const QR_UCET_ZOBRAZENI = '2403640909/2010';
 function ocistitProSpayd(text) {
   return (text || '')
     .normalize('NFD').replace(/[̀-ͯ]/g, '')

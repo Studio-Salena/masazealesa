@@ -4131,8 +4131,8 @@ function uctenkaRadek(label, hodnota) {
 // Stejný bankovní účet a stejný SPAYD (QR platba) formát jako na veřejném
 // webu (index.html, PK_UCET_IBAN) — QR kód na účtence umožní klientce
 // rovnou zaplatit naskenováním, místo ručního opisování čísla účtu.
-const UCTENKA_UCET_IBAN = 'CZ6708000000003181537133';
-const UCTENKA_UCET_ZOBRAZENI = '3181537133/0800';
+const UCTENKA_UCET_IBAN = 'CZ7420100000002403640909';
+const UCTENKA_UCET_ZOBRAZENI = '2403640909/2010';
 function uctenkaOcistitProSpayd(text) {
   return (text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[*+]/g, ' ').trim();
 }
