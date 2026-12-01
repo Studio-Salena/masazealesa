@@ -814,7 +814,10 @@ async function vytvoritPoukaz(client, {
   // žádosti (viz POST /api/poukazy/zadost), u ručního vydání v adminu zůstává
   // výchozí 'klasicky' (admin si šablonu stejně vybírá znovu až při tisku).
   sablona = 'klasicky',
-  vyzvednutiTermin = null
+  vyzvednutiTermin = null,
+  // Volba doručení (osobne|email) — u poukazů z webu snímek z žádosti (viz
+  // POST /api/poukazy/zadost), u ručního vydání v adminu zůstává 'osobne'.
+  zpusobDoruceni = 'osobne'
 }) {
   const platnostDo = new Date();
   platnostDo.setMonth(platnostDo.getMonth() + platnostMesicu);
@@ -827,9 +830,9 @@ async function vytvoritPoukaz(client, {
     ? await pridelitCisloParagonu(client, zaplacenoKdy || new Date())
     : null;
   const { rows: [poukaz] } = await client.query(
-    `INSERT INTO poukazy (kod, hodnota, zustatek, platnost_do, zakoupeno_kde, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, konkretni_masaz, zpusob_platby, stav, klientka_id, ucel, sleva_kc, stav_uhrady, zaplaceno_kdy, zaplaceno_zpetne, kontaktni_platba, idempotency_klic, cislo_paragonu, sablona, vyzvednuti_termin)
-     VALUES ($1,$2,$2,$3,$4,$5,$6,$7,$8,$9,$10,'aktivni',$11,$12,$13,$14,$15,false,$16,$17,$18,$19,$20) RETURNING *`,
-    [vygenerovatKod(ucel), hodnota, platnostDo.toISOString().slice(0, 10), zakoupenoKde, kupujiciJmeno || null, kupujiciEmail || null, kupujiciTelefon || null, proKoho, konkretniMasaz, zpusobPlatby, klientkaId, ucel, Number(slevaKc) || 0, stavUhrady, zaplacenoKdy, kontaktniPlatba, idempotencyKlic, cisloParagonu, sablona, vyzvednutiTermin]
+    `INSERT INTO poukazy (kod, hodnota, zustatek, platnost_do, zakoupeno_kde, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, konkretni_masaz, zpusob_platby, stav, klientka_id, ucel, sleva_kc, stav_uhrady, zaplaceno_kdy, zaplaceno_zpetne, kontaktni_platba, idempotency_klic, cislo_paragonu, sablona, vyzvednuti_termin, zpusob_doruceni)
+     VALUES ($1,$2,$2,$3,$4,$5,$6,$7,$8,$9,$10,'aktivni',$11,$12,$13,$14,$15,false,$16,$17,$18,$19,$20,$21) RETURNING *`,
+    [vygenerovatKod(ucel), hodnota, platnostDo.toISOString().slice(0, 10), zakoupenoKde, kupujiciJmeno || null, kupujiciEmail || null, kupujiciTelefon || null, proKoho, konkretniMasaz, zpusobPlatby, klientkaId, ucel, Number(slevaKc) || 0, stavUhrady, zaplacenoKdy, kontaktniPlatba, idempotencyKlic, cisloParagonu, sablona, vyzvednutiTermin, zpusobDoruceni]
   );
   return poukaz;
 }
@@ -939,6 +942,22 @@ function nacistObchodniPodminkyPdf() {
     }
   }
   return obchodniPodminkyPdfCache || null;
+}
+// Informační letáček, který se jinak vkládá do obálky k fyzickému poukazu
+// (viz assets/poukaz-info.pdf) — přikládá se k e-mailu při zaslání poukazu
+// na dálku (POST /api/admin/poukazy/:id/poslat-email). Nepovinný: pokud
+// soubor chybí, e-mail se pošle i bez něj, jen se zaloguje varování.
+let poukazInfoPdfCache = null;
+function nacistPoukazInfoPdf() {
+  if (poukazInfoPdfCache === null) {
+    try {
+      poukazInfoPdfCache = fs.readFileSync(path.join(__dirname, 'assets', 'poukaz-info.pdf'));
+    } catch (e) {
+      console.error('Nepodařilo se načíst assets/poukaz-info.pdf (e-mail s poukazem půjde bez letáčku):', e.message);
+      poukazInfoPdfCache = false;
+    }
+  }
+  return poukazInfoPdfCache || null;
 }
 
 function formatDatumCz(datumIso) {
@@ -1235,14 +1254,16 @@ async function vytvoritSpaydQrDataUrl(castka, zprava) {
 // dálku podle zpusobPlatby ze žádosti), proto jde o samostatný e-mail, ne o
 // odeslatUctenkuEmailem výš (ta je jen pro skutečně právě přijatou platbu).
 // Fire and forget — stejný princip jako výš (viz volání níž s .catch()).
-async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby) {
+async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby, zpusobDoruceni) {
   if (!poukaz.kupujici_email) return;
   const prijmeni = ziskatPrijmeni(poukaz.kupujici_jmeno);
   const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
   const popisPredmetu = poukaz.konkretni_masaz
     ? `na masáž <strong>${poukaz.konkretni_masaz}</strong>`
     : `v hodnotě <strong>${Number(poukaz.hodnota).toLocaleString('cs-CZ')} Kč</strong>`;
-  const vyzvednutiRadek = poukaz.vyzvednuti_termin
+  // U doručení e-mailem se nikam nevyzvedává — zmínka o termínu vyzvednutí by
+  // tu byla zavádějící (viz zpusobDoruceni níž).
+  const vyzvednutiRadek = (zpusobDoruceni !== 'email' && poukaz.vyzvednuti_termin)
     ? `<p>Napsala jste, že si ho přejete vyzvednout <strong>${new Date(poukaz.vyzvednuti_termin).toLocaleDateString('cs-CZ')}</strong> — pokud by se to změnilo, napište nebo zavolejte.</p>`
     : '';
 
@@ -1250,9 +1271,12 @@ async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby) {
   if (zpusobPlatby === 'qr' || zpusobPlatby === 'prevodem') {
     const castka = Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0);
     const qrDataUrl = await vytvoritSpaydQrDataUrl(castka, 'Darkovy poukaz ' + (poukaz.kupujici_jmeno || ''));
+    const zaveti = zpusobDoruceni === 'email'
+      ? '<p>Jakmile platbu přijmeme, poukaz vám pošleme na tento e-mail.</p>'
+      : '<p>Jakmile platbu přijmeme, dáme vědět a poukaz bude připraven k vyzvednutí.</p>';
     platebniRadek = `<p>Platbu můžete provést i na dálku — naskenujte QR kód v bankovní aplikaci, nebo zadejte platbu ručně na účet <strong>${QR_UCET_ZOBRAZENI}</strong>, částka <strong>${Number(castka).toLocaleString('cs-CZ')} Kč</strong>.</p>` +
       (qrDataUrl ? `<p><img src="${qrDataUrl}" alt="QR kód k platbě" width="200" height="200" style="display:block;margin:10px 0"></p>` : '') +
-      '<p>Jakmile platbu přijmeme, dáme vědět a poukaz bude připraven k vyzvednutí.</p>';
+      zaveti;
   }
 
   const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
@@ -1631,10 +1655,13 @@ app.post('/api/rezervace', async (req, res) => {
 
 // Žádost o dárkový poukaz z webového formuláře
 app.post('/api/poukazy/zadost', async (req, res) => {
-  const { hodnota, poukaz_typ_id, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, vzkaz, konkretni_masaz, zpusob_platby, promo_kod, sablona, vyzvednuti_termin } = req.body || {};
+  const { hodnota, poukaz_typ_id, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, vzkaz, konkretni_masaz, zpusob_platby, promo_kod, sablona, vyzvednuti_termin, zpusob_doruceni } = req.body || {};
   // Vzhled poukazu — jen tyto dvě hodnoty existují (viz nastaveni.poukaz_obrazek_<klic>
   // v adminu); cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'klasicky'.
   const sablonaKUlozeni = ['klasicky', 'vanocni'].includes(sablona) ? sablona : 'klasicky';
+  // Doručení poukazu — osobní vyzvednutí (výchozí) nebo zaslání na e-mail jako
+  // PDF. Cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'osobne'.
+  const doruceniKUlozeni = zpusob_doruceni === 'email' ? 'email' : 'osobne';
   // Termín vyzvednutí je čistě informativní přání zákaznice (nerezervuje žádný
   // reálný časový slot) — nepovinné, jen formální kontrola platného data.
   let vyzvednutiKUlozeni = null;
@@ -1691,6 +1718,11 @@ app.post('/api/poukazy/zadost', async (req, res) => {
   if (!['qr', 'prevodem', 'pri_prevzeti'].includes(zpusob_platby)) {
     return res.status(400).json({ chyba: 'Vyberte prosím způsob platby.' });
   }
+  // Doručení e-mailem nemá žádnou událost "vyzvednutí", u které by šlo
+  // zaplatit osobně — platba musí být na dálku.
+  if (doruceniKUlozeni === 'email' && zpusob_platby === 'pri_prevzeti') {
+    return res.status(400).json({ chyba: 'Při zaslání poukazu na e-mail je potřeba zaplatit na dálku (QR kódem nebo převodem).' });
+  }
   // Akce „Stromeček“ — žádost i záznam o využití slevy v jedné transakci
   const promoKod = normalizovatPromoKod(promo_kod);
   const client = await db.connect();
@@ -1703,9 +1735,9 @@ app.post('/api/poukazy/zadost', async (req, res) => {
     }
     const slevaKc = promo ? promo.sleva : 0;
     const { rows: [zadost] } = await client.query(
-      `INSERT INTO poukazy_zadosti (hodnota, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, vzkaz, konkretni_masaz, zpusob_platby, platnost_mesicu, stav, sleva_kc, promo_kod, sablona, vyzvednuti_termin)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'nova',$10,$11,$12,$13) RETURNING *`,
-      [hodnotaCislo, kupujici_jmeno, kupujici_email, kupujici_telefon || null, pro_koho || null, vzkaz || null, konkretni_masaz || null, zpusob_platby, platnostMesicu, slevaKc, slevaKc ? promo.kod : null, sablonaKUlozeni, vyzvednutiKUlozeni]
+      `INSERT INTO poukazy_zadosti (hodnota, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, vzkaz, konkretni_masaz, zpusob_platby, platnost_mesicu, stav, sleva_kc, promo_kod, sablona, vyzvednuti_termin, zpusob_doruceni)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'nova',$10,$11,$12,$13,$14) RETURNING *`,
+      [hodnotaCislo, kupujici_jmeno, kupujici_email, kupujici_telefon || null, pro_koho || null, vzkaz || null, konkretni_masaz || null, zpusob_platby, platnostMesicu, slevaKc, slevaKc ? promo.kod : null, sablonaKUlozeni, vyzvednutiKUlozeni, doruceniKUlozeni]
     );
     if (promo && promo.vyuzitiId) {
       await client.query('UPDATE promo_poukaz_vyuziti SET objednavka_id = $1 WHERE id = $2', [zadost.id, promo.vyuzitiId]);
@@ -3546,7 +3578,7 @@ app.patch('/api/admin/poukazy/:id/stav', async (req, res) => {
 // aktivního/částečně využitého poukazu — u uzavřeného (použitý/zrušený) by
 // to nic neznamenalo; "pro koho" a šablona jdou upravit vždy (čistě popisné).
 app.patch('/api/admin/poukazy/:id', async (req, res) => {
-  const { pro_koho, sablona, platnost_do } = req.body || {};
+  const { pro_koho, sablona, platnost_do, zpusob_doruceni } = req.body || {};
   const sloupce = [];
   const hodnoty = [];
   let i = 1;
@@ -3558,6 +3590,10 @@ app.patch('/api/admin/poukazy/:id', async (req, res) => {
   if (sablona !== undefined) {
     if (!['klasicky', 'vanocni'].includes(sablona)) return res.status(400).json({ chyba: 'Neplatná šablona poukazu.' });
     sloupce.push(`sablona = $${i++}`); hodnoty.push(sablona);
+  }
+  if (zpusob_doruceni !== undefined) {
+    if (!['osobne', 'email'].includes(zpusob_doruceni)) return res.status(400).json({ chyba: 'Neplatný způsob doručení.' });
+    sloupce.push(`zpusob_doruceni = $${i++}`); hodnoty.push(zpusob_doruceni);
   }
   let kontrolaStavuProPlatnost = false;
   if (platnost_do !== undefined) {
@@ -3639,6 +3675,44 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+// Zaslání poukazu na dálku jako PDF e-mailem — klientka si místo osobního
+// vyzvednutí vybere doručení e-mailem (viz zpusob_doruceni). PDF kartičky
+// poukazu se renderuje KLIENTSKY (admin.html, stejné html2canvas/jsPDF jako
+// u "Uložit PDF"), server ho jen přibalí k e-mailu — vždy jde o VÝSLOVNOU
+// ruční akci admina, nikdy automaticky po schválení žádosti/platbě.
+app.post('/api/admin/poukazy/:id/poslat-email', async (req, res) => {
+  const { pdfBase64 } = req.body || {};
+  if (!pdfBase64 || typeof pdfBase64 !== 'string') {
+    return res.status(400).json({ chyba: 'Chybí PDF poukazu k odeslání.' });
+  }
+  try {
+    const { rows: [poukaz] } = await db.query('SELECT * FROM poukazy WHERE id = $1', [req.params.id]);
+    if (!poukaz) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
+    if (!poukaz.kupujici_email) return res.status(400).json({ chyba: 'Tento poukaz nemá uložený e-mail kupující.' });
+
+    const pdfPoukazu = Buffer.from(pdfBase64.replace(/^data:application\/pdf;base64,/, ''), 'base64');
+    const infoPdf = nacistPoukazInfoPdf();
+    const prilohy = [{ filename: 'poukaz-' + poukaz.kod + '.pdf', content: pdfPoukazu }];
+    if (infoPdf) prilohy.push({ filename: 'info-k-poukazu.pdf', content: infoPdf });
+
+    const prijmeni = ziskatPrijmeni(poukaz.kupujici_jmeno);
+    const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
+    const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
+      <p>v příloze zasíláme váš dárkový poukaz (kód <strong>${poukaz.kod}</strong>), platný do <strong>${new Date(poukaz.platnost_do).toLocaleDateString('cs-CZ')}</strong>${infoPdf ? ', a k němu i informační letáček' : ''}.</p>
+      <p>Kód poukazu si prosím uschovejte — kontrolujeme ho osobně při vaší návštěvě salonu.</p>
+      <p style="font-size:0.85rem;color:#777">Alena Hasalová · Masáže Alesa · Včelín 1211, 768 24 Hulín · IČO: 03237885</p>
+      <p>S pozdravem,<br><strong>Alena Hasalová</strong><br>Masáže Alesa</p>`;
+    const uspech = await odeslatEmail(poukaz.kupujici_email, 'Váš dárkový poukaz – Masáže Alesa', emailSablona(telo), prilohy);
+    if (!uspech) return res.status(502).json({ chyba: 'E-mail se nepodařilo odeslat.' });
+
+    const { rows: [aktualizovany] } = await db.query(
+      'UPDATE poukazy SET odeslano_emailem_kdy = now() WHERE id = $1 RETURNING *',
+      [req.params.id]
+    );
+    res.json({ ok: true, poukaz: aktualizovany });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 
 // Etapa 2 — DOPLNĚNÍ historického údaje o platbě, která proběhla v minulosti
@@ -3970,11 +4044,12 @@ app.patch('/api/admin/poukazy/zadosti/:id/stav', async (req, res) => {
         kupujiciJmeno: zadost.kupujici_jmeno, kupujiciEmail: zadost.kupujici_email, kupujiciTelefon: zadost.kupujici_telefon,
         proKoho: zadost.pro_koho, konkretniMasaz: zadost.konkretni_masaz,
         klientkaId, ucel: 'prodej', slevaKc: Number(zadost.sleva_kc) || 0, stavUhrady: 'nezaplaceno',
-        sablona: zadost.sablona || 'klasicky', vyzvednutiTermin: zadost.vyzvednuti_termin
+        sablona: zadost.sablona || 'klasicky', vyzvednutiTermin: zadost.vyzvednuti_termin,
+        zpusobDoruceni: zadost.zpusob_doruceni || 'osobne'
       });
       await client.query('COMMIT');
       res.json({ ok: true, poukaz });
-      odeslatPotvrzeniZadostiEmailem(poukaz, zadost.zpusob_platby).catch(e => console.error('odeslatPotvrzeniZadostiEmailem selhalo:', e));
+      odeslatPotvrzeniZadostiEmailem(poukaz, zadost.zpusob_platby, zadost.zpusob_doruceni).catch(e => console.error('odeslatPotvrzeniZadostiEmailem selhalo:', e));
       return;
     }
     await client.query('COMMIT');

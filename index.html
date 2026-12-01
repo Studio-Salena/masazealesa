@@ -1847,6 +1847,13 @@
         <button type="button" class="rez-slot-btn" onclick="pkVybratSablonu('vanocni',this)">🎄 Vánoční</button>
       </div>
     </div>
+    <div class="form-field form-field-full" style="margin-bottom:1.1rem">
+      <label>Jak chcete poukaz předat</label>
+      <div class="rez-slots" id="pkDoruceniSlots" style="justify-content:flex-start">
+        <button type="button" class="rez-slot-btn selected" onclick="pkVybratDoruceni('osobne',this)">🤝 Vyzvednutí osobně</button>
+        <button type="button" class="rez-slot-btn" onclick="pkVybratDoruceni('email',this)">📧 Zaslat na e-mail</button>
+      </div>
+    </div>
     <div class="form-row">
       <div class="form-field">
         <label for="pkProKoho">Pro koho je poukaz</label>
@@ -2742,6 +2749,7 @@ var pkVybranyTypId = null; // id vybrané varianty poukazy_typy — podle ní se
 var pkVybranyKonkretniMasaz = null;
 var pkVybranyZpusobPlatby = null;
 var pkVybranaSablona = 'klasicky';
+var pkVybranyZpusobDoruceni = 'osobne';
 var PK_UCET_IBAN = 'CZ7420100000002403640909';
 var PK_UCET_ZOBRAZENI = '2403640909/2010';
 
@@ -2796,9 +2804,33 @@ function pkVybratSablonu(klic, btn) {
   pkVybranaSablona = klic;
   pkOznacitTlacitko('pkSablonaSlots', btn);
 }
+function pkVybratDoruceni(klic, btn) {
+  pkVybranyZpusobDoruceni = klic;
+  pkOznacitTlacitko('pkDoruceniSlots', btn);
+  // Při doručení e-mailem nemá "Při převzetí" smysl (není žádné osobní
+  // vyzvednutí, u kterého by šlo zaplatit) — pokud bylo vybráno, zrušit.
+  if (klic === 'email' && pkVybranyZpusobPlatby === 'pri_prevzeti') {
+    pkVybranyZpusobPlatby = null;
+    pkOznacitTlacitko('pkPlatbaSlots', null);
+  }
+  pkRenderPlatbaBox();
+}
 function pkRenderPlatbaBox() {
   var box = document.getElementById('pkPlatbaBox');
-  if (!pkVybranyZpusobPlatby) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  // "Při převzetí" nemá u e-mailového doručení smysl — není žádné osobní
+  // vyzvednutí, u kterého by šlo zaplatit (viz pkVybratDoruceni).
+  var priPrevzetiBtn = document.querySelector('#pkPlatbaSlots .rez-slot-btn[onclick*="pri_prevzeti"]');
+  if (priPrevzetiBtn) priPrevzetiBtn.style.display = pkVybranyZpusobDoruceni === 'email' ? 'none' : '';
+
+  if (!pkVybranyZpusobPlatby) {
+    if (pkVybranyZpusobDoruceni === 'email') {
+      box.style.display = 'block';
+      box.innerHTML = '<p class="pk-platba-hint">U doručení e-mailem je potřeba zaplatit na dálku — vyberte prosím QR kód nebo převod.</p>';
+    } else {
+      box.style.display = 'none'; box.innerHTML = '';
+    }
+    return;
+  }
 
   if (pkVybranyZpusobPlatby === 'pri_prevzeti') {
     box.style.display = 'block';
@@ -2854,7 +2886,7 @@ async function pkOdeslat() {
     var res = await fetch(API + '/poukazy/zadost', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hodnota: pkVybranaHodnota, poukaz_typ_id: pkVybranyTypId, kupujici_jmeno: jmeno, kupujici_email: email, kupujici_telefon: telefon, pro_koho: proKoho, vzkaz: vzkaz, konkretni_masaz: pkVybranyKonkretniMasaz, zpusob_platby: pkVybranyZpusobPlatby, promo_kod: promoKod, sablona: pkVybranaSablona, vyzvednuti_termin: vyzvednuti || null })
+      body: JSON.stringify({ hodnota: pkVybranaHodnota, poukaz_typ_id: pkVybranyTypId, kupujici_jmeno: jmeno, kupujici_email: email, kupujici_telefon: telefon, pro_koho: proKoho, vzkaz: vzkaz, konkretni_masaz: pkVybranyKonkretniMasaz, zpusob_platby: pkVybranyZpusobPlatby, promo_kod: promoKod, sablona: pkVybranaSablona, vyzvednuti_termin: vyzvednuti || null, zpusob_doruceni: pkVybranyZpusobDoruceni })
     });
     var vysledek = await res.json();
     if (!res.ok) { zprava.textContent = vysledek.chyba || 'Žádost se nepodařilo odeslat.'; zprava.className = 'form-msg err'; return; }
@@ -2874,6 +2906,7 @@ async function pkOdeslat() {
     pkOznacitTlacitko('pkHodnotaSlots', null);
     pkOznacitTlacitko('pkPlatbaSlots', null);
     pkVybratSablonu('klasicky', document.querySelector('#pkSablonaSlots .rez-slot-btn'));
+    pkVybratDoruceni('osobne', document.querySelector('#pkDoruceniSlots .rez-slot-btn'));
     pkVybranaHodnota = null;
     pkVybranyTypId = null;
     pkVybranyKonkretniMasaz = null;

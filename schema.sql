@@ -178,6 +178,8 @@ create table if not exists poukazy (
   zpusob_platby text, -- qr | prevodem | pri_prevzeti | hotove (nepovinné, jen u poukazů z webu)
   sablona text not null default 'klasicky', -- klasicky | vanocni — vzhled poukazu k tisku, snímek z žádosti (viz poukazy_zadosti.sablona)
   vyzvednuti_termin date, -- nepovinné: kdy si zákaznice přeje poukaz vyzvednout (jen u poukazů z webu)
+  zpusob_doruceni text not null default 'osobne' check (zpusob_doruceni in ('osobne','email')), -- osobne | email — snímek z žádosti (viz poukazy_zadosti.zpusob_doruceni)
+  odeslano_emailem_kdy timestamptz, -- kdy admin skutečně odeslala PDF poukazu e-mailem (viz POST .../poslat-email); NULL = ještě neodesláno
   stav text not null default 'aktivni', -- aktivni | castecne_vyuzity | pouzity | zruseny
   -- "prošlý" se nikde neukládá jako stav — dopočítává se za běhu z platnost_do,
   -- ať je vždy aktuální bez nutnosti plánované úlohy, která by stav přepínala.
@@ -298,6 +300,7 @@ create table if not exists poukazy_zadosti (
   platnost_mesicu integer, -- snímek z poukazy_typy.platnost_mesicu v době žádosti; NULL = konkrétní masáž (při schválení se použije 12)
   sablona text not null default 'klasicky', -- klasicky | vanocni — vzhled poukazu zvolený na webu, přenáší se do poukazy.sablona při schválení
   vyzvednuti_termin date, -- nepovinné: kdy si zákaznice přeje poukaz vyzvednout
+  zpusob_doruceni text not null default 'osobne' check (zpusob_doruceni in ('osobne','email')), -- osobne | email — zvoleno na webu, přenáší se do poukazy.zpusob_doruceni při schválení
   stav text not null default 'nova', -- nova | vyrizena | zamitnuta
   vytvoreno timestamptz not null default now()
 );
