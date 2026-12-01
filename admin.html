@@ -1728,6 +1728,7 @@ tr:hover td{background:var(--cream)}
 
 <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script>
 // ⚠️ Jakmile zprovozníš backend na Renderu, sem doplň jeho URL adresu:
 const API = 'https://masazealesa.onrender.com/api';
@@ -4127,8 +4128,33 @@ function uctenkaOddelovac() { return '-'.repeat(UCTENKA_SIRKA_ZNAKU); }
 function uctenkaRadek(label, hodnota) {
   return escapeHtml(label) + ': ' + escapeHtml(hodnota);
 }
+// Stejný bankovní účet a stejný SPAYD (QR platba) formát jako na veřejném
+// webu (index.html, PK_UCET_IBAN) — QR kód na účtence umožní klientce
+// rovnou zaplatit naskenováním, místo ručního opisování čísla účtu.
+const UCTENKA_UCET_IBAN = 'CZ6708000000003181537133';
+const UCTENKA_UCET_ZOBRAZENI = '3181537133/0800';
+function uctenkaOcistitProSpayd(text) {
+  return (text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[*+]/g, ' ').trim();
+}
+// Vrátí SVG tag QR kódu pro platbu dané částky, nebo null (žádná platba QR
+// kódem — buď castka není kladná, nebo sestavení selhalo). "zprava" je
+// volný popisek do platby (variabilní symbol se nepoužívá, SPAYD MSG stačí).
+function uctenkaQrSvg(castka, zprava) {
+  if (!(Number(castka) > 0)) return null;
+  try {
+    const zpravaOcistena = uctenkaOcistitProSpayd(zprava).slice(0, 60);
+    const spayd = 'SPD*1.0*ACC:' + UCTENKA_UCET_IBAN + '*AM:' + Number(castka).toFixed(2) + '*CC:CZK*MSG:' + zpravaOcistena;
+    const qr = qrcode(0, 'M');
+    qr.addData(spayd);
+    qr.make();
+    return qr.createSvgTag({ cellSize: 4, margin: 2 });
+  } catch (e) {
+    return null;
+  }
+}
 let posledniUctenkaText = '';
-function otevritUctenku(radky, cisloDokladu, popisekDokladu) {
+let posledniUctenkaQrSvg = '';
+function otevritUctenku(radky, cisloDokladu, popisekDokladu, qrSvg) {
   posledniUctenkaText = [
     ...UCTENKA_PRODEJCE,
     uctenkaOddelovac(),
@@ -4139,7 +4165,11 @@ function otevritUctenku(radky, cisloDokladu, popisekDokladu) {
     'info@masazealesa.cz',
     'Děkujeme!'
   ].join('\n');
-  document.getElementById('uctenkaObsah').innerHTML = posledniUctenkaText;
+  posledniUctenkaQrSvg = qrSvg || '';
+  const qrHtml = qrSvg
+    ? '<div style="text-align:center;margin-top:10px">' + qrSvg + '<div>Platba QR kódem</div><div>' + escapeHtml(UCTENKA_UCET_ZOBRAZENI) + '</div></div>'
+    : '';
+  document.getElementById('uctenkaObsah').innerHTML = posledniUctenkaText + qrHtml;
   document.getElementById('uctenkaPageFormat').textContent = '@page{size:58mm auto;margin:0}';
   // Tlačítko "Sdílet do appky" (Web Share API) jde použít jen tam, kde ho
   // prohlížeč podporuje (Android Chrome ano, desktop prohlížeče obvykle ne) —
@@ -4148,14 +4178,48 @@ function otevritUctenku(radky, cisloDokladu, popisekDokladu) {
   openModal('modalUctenka');
 }
 function vytisknoutUctenku() { window.print(); }
+// Převede QR SVG (vytvořené uctenkaQrSvg) na PNG soubor pro sdílení jako
+// obrázek (navigator.share s "files" — text samotný by QR kód nedokázal
+// přenést). Vrací null, když cokoli selže — volající se pak bezpečně vrátí
+// k prostému textovému sdílení, žádná výjimka se nešíří dál.
+async function svgNaPngSoubor(svgText, nazevSouboru) {
+  try {
+    const rozmer = svgText.match(/width="(\d+)(?:px)?".*?height="(\d+)(?:px)?"/s);
+    const sirka = rozmer ? Number(rozmer[1]) : 200;
+    const vyska = rozmer ? Number(rozmer[2]) : 200;
+    const img = new Image();
+    const nacteno = new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; });
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
+    await nacteno;
+    const canvas = document.createElement('canvas');
+    canvas.width = sirka; canvas.height = vyska;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, sirka, vyska);
+    ctx.drawImage(img, 0, 0, sirka, vyska);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) return null;
+    return new File([blob], nazevSouboru, { type: 'image/png' });
+  } catch (e) {
+    return null;
+  }
+}
 // Pošle účtenku jako čistý text přes systémové sdílení Androidu (Web Share
 // API) — otevře nabídku "Sdílet do…", kde si uživatelka vybere JAKOUKOLI
 // appku na tiskárnu (žádná appka se nepředpokládá napevno). Appka pak text
 // vytiskne svým vlastním způsobem, takže odpadá závislost na tom, jestli
 // daná appka správně renderuje CSS/vzhled stránky (viz window.print() výš,
-// kde se to různě lišilo appku od appky).
+// kde se to různě lišilo appku od appky). Je-li na účtence QR platba, zkusí
+// se poslat navíc i jako obrázek (ne jen zmínka v textu) — pokud appka/
+// prohlížeč sdílení souborů nepodporuje, potichu se pokračuje jen s textem.
 async function sdiletUctenku() {
   try {
+    if (posledniUctenkaQrSvg && navigator.canShare) {
+      const soubor = await svgNaPngSoubor(posledniUctenkaQrSvg, 'qr-platba.png');
+      if (soubor && navigator.canShare({ files: [soubor] })) {
+        await navigator.share({ text: odstranitDiakritiku(posledniUctenkaText), files: [soubor] });
+        return;
+      }
+    }
     await navigator.share({ text: odstranitDiakritiku(posledniUctenkaText) });
   } catch (e) {
     // Uživatelka sdílení zrušila, nebo appka na pozadí selhala — nic
@@ -4167,15 +4231,21 @@ function otevritUctenkuProdeje(prodej) {
     uctenkaRadek('Datum', new Date(prodej.vytvoreno).toLocaleString('cs-CZ', { dateStyle: 'short', timeStyle: 'short' })),
     uctenkaRadek('Masáž', prodej.masaz),
   ];
+  let qrCastka = null;
   if (prodej.poukaz_castka) {
     radky.push(uctenkaRadek('Uplatněno z poukazu', Number(prodej.poukaz_castka).toLocaleString('cs-CZ') + ' Kč'));
     const zbytek = Number(prodej.cena) - Number(prodej.poukaz_castka);
-    if (zbytek > 0) radky.push(uctenkaRadek('Doplatek (' + (platbaZpusobLabel[prodej.zpusob_platby] || prodej.zpusob_platby) + ')', zbytek.toLocaleString('cs-CZ') + ' Kč'));
+    if (zbytek > 0) {
+      radky.push(uctenkaRadek('Doplatek (' + (platbaZpusobLabel[prodej.zpusob_platby] || prodej.zpusob_platby) + ')', zbytek.toLocaleString('cs-CZ') + ' Kč'));
+      qrCastka = zbytek;
+    }
   } else {
     radky.push(uctenkaRadek('Cena', Number(prodej.cena).toLocaleString('cs-CZ') + ' Kč'));
     radky.push(uctenkaRadek('Způsob platby', platbaZpusobLabel[prodej.zpusob_platby] || prodej.zpusob_platby));
+    qrCastka = Number(prodej.cena);
   }
-  otevritUctenku(radky, prodej.cislo_paragonu || ('P-' + prodej.id));
+  const qrSvg = prodej.zpusob_platby === 'qr' ? uctenkaQrSvg(qrCastka, prodej.masaz) : null;
+  otevritUctenku(radky, prodej.cislo_paragonu || ('P-' + prodej.id), undefined, qrSvg);
 }
 function otevritUctenkuPoukazu(poukaz) {
   const zakoupenoLabel = { web: 'Přes web', osobne: 'Osobně v salonu', vratka: 'Vratka' }[poukaz.zakoupeno_kde] || poukaz.zakoupeno_kde;
@@ -4188,7 +4258,12 @@ function otevritUctenkuPoukazu(poukaz) {
   ];
   if (poukaz.zpusob_platby) radky.push(uctenkaRadek('Způsob platby', platbaZpusobLabel[poukaz.zpusob_platby] || poukaz.zpusob_platby));
   if (poukaz.kupujici_jmeno) radky.push(uctenkaRadek('Kupující', poukaz.kupujici_jmeno));
-  otevritUctenku(radky, poukaz.cislo_paragonu || ('V-' + poukaz.id));
+  // Skutečně zaplacená částka = hodnota mínus případná sleva (akce
+  // „Stromeček“) — stejný výpočet jako v Účetnictví (server.js), hodnota
+  // poukazu samotná zůstává vždy plná bez ohledu na slevu.
+  const zaplaceno = Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0);
+  const qrSvg = poukaz.zpusob_platby === 'qr' ? uctenkaQrSvg(zaplaceno, 'Poukaz ' + poukaz.kod) : null;
+  otevritUctenku(radky, poukaz.cislo_paragonu || ('V-' + poukaz.id), undefined, qrSvg);
 }
 // Nová účtenka za prodej produktu (dřív tu žádná nebyla — prodej se jen
 // zaznamenal beze stopy pro klientku). Stejný vzor jako otevritUctenkuProdeje.
@@ -4198,7 +4273,8 @@ function otevritUctenkuProduktu(prodej) {
     uctenkaRadek(prodej.nazev + (prodej.mnozstvi > 1 ? ' × ' + prodej.mnozstvi : ''), Number(prodej.cena_celkem).toLocaleString('cs-CZ') + ' Kč'),
     uctenkaRadek('Způsob platby', platbaZpusobLabel[prodej.zpusob_platby] || prodej.zpusob_platby)
   ];
-  otevritUctenku(radky, prodej.cislo_paragonu || ('PP-' + prodej.id));
+  const qrSvg = prodej.zpusob_platby === 'qr' ? uctenkaQrSvg(prodej.cena_celkem, prodej.nazev) : null;
+  otevritUctenku(radky, prodej.cislo_paragonu || ('PP-' + prodej.id), undefined, qrSvg);
 }
 function otevritUctenkuTest() {
   const radky = [
@@ -5671,7 +5747,8 @@ async function vytisknoutUctenkuZPlatby(id) {
     uctenkaRadek(jeVratka ? 'Vráceno' : 'Částka', Math.abs(Number(p.castka)).toLocaleString('cs-CZ') + ' Kč'),
     uctenkaRadek('Způsob platby', platbaZpusobLabel[p.zpusob_platby] || p.zpusob_platby)
   ].filter(Boolean);
-  otevritUctenku(radky, p.cislo_paragonu || ((jeVratka ? 'VR-' : 'PL-') + p.id), jeVratka ? 'Vratka' : 'Doklad č.');
+  const qrSvg = (!jeVratka && p.zpusob_platby === 'qr') ? uctenkaQrSvg(Math.abs(Number(p.castka)), r ? r.masaz : 'Platba') : null;
+  otevritUctenku(radky, p.cislo_paragonu || ((jeVratka ? 'VR-' : 'PL-') + p.id), jeVratka ? 'Vratka' : 'Doklad č.', qrSvg);
 }
 function exportCsvUcetnictvi() {
   if (!posledniUcetnictvi) return;
