@@ -527,6 +527,13 @@ drop trigger if exists promo_vyuziti_bez_mazani on promo_poukaz_vyuziti;
 create trigger promo_vyuziti_bez_mazani before delete on promo_poukaz_vyuziti
   for each row execute function promo_zakaz_mazani();
 
+-- Počítadlo, kolikrát se načetla stránka stromecek.html (QR kód na stromečku
+-- na náměstí) — jen pro přehled zájmu, nijak nesouvisí s využitím slevy výš.
+create table if not exists stromecek_zobrazeni (
+  id serial primary key,
+  vytvoreno timestamptz not null default now()
+);
+
 -- Sleva u rezervace / žádosti / poukazu (snímek, stejně jako cena)
 alter table rezervace       add column if not exists sleva_kc numeric not null default 0;
 alter table rezervace       add column if not exists promo_kod text;

@@ -1919,6 +1919,16 @@ app.get('/api/promo/stav', async (req, res) => {
   } catch (e) { console.error('GET /api/promo/stav selhalo:', e); res.status(500).json({ chyba: 'Interní chyba serveru.' }); }
 });
 
+// Počítadlo, kolikrát se načetla stránka stromecek.html (QR kód na stromečku
+// na náměstí) — volá se jednou při načtení stránky (viz stromecek.html), bez
+// přihlašování. Jen vanity metrika, žádné osobní údaje se neukládají.
+app.post('/api/stromecek/zobrazeni', async (req, res) => {
+  try {
+    await db.query('INSERT INTO stromecek_zobrazeni DEFAULT VALUES');
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ chyba: 'Interní chyba serveru.' }); }
+});
+
 // Ověření kódu ve formuláři (nic neukládá) — skutečné uplatnění dělá až
 // POST /api/rezervace nebo /api/poukazy/zadost v transakci se zápisem
 app.post('/api/promo/overit', async (req, res) => {
@@ -5797,7 +5807,7 @@ app.get('/api/cron/eet-odeslat', async (req, res) => {
 // Přehled: nastavení akcí + všechna využití i se jménem z rezervace/žádosti
 app.get('/api/admin/promo', async (req, res) => {
   try {
-    const [akce, vyuziti] = await Promise.all([
+    const [akce, vyuziti, zobrazeni] = await Promise.all([
       db.query(`SELECT k.*,
           (SELECT count(*)::int FROM promo_poukaz_vyuziti v WHERE v.kod = k.kod AND v.status = 'pouzito') AS pouzito,
           (SELECT count(*)::int FROM promo_poukaz_vyuziti v WHERE v.kod = k.kod AND v.status = 'vraceno') AS vraceno,
@@ -5810,11 +5820,15 @@ app.get('/api/admin/promo', async (req, res) => {
         LEFT JOIN rezervace r ON v.typ = 'rezervace' AND r.id = v.objednavka_id
         LEFT JOIN poukazy_zadosti z ON v.typ = 'poukaz' AND z.id = v.objednavka_id
         WHERE v.objednavka_id IS NOT NULL
-        ORDER BY v.vytvoreno DESC`)
+        ORDER BY v.vytvoreno DESC`),
+      // Kolikrát se načetla stránka stromecek.html (QR kód na stromečku) —
+      // nezávislé na konkrétním promo kódu, jen přehled zájmu.
+      db.query('SELECT count(*)::int AS pocet, min(vytvoreno) AS prvni FROM stromecek_zobrazeni')
     ]);
     res.json({
       akce: akce.rows.map(a => ({ ...a, zbyva: a.strop === null ? null : Math.max(0, a.strop - a.pouzito) })),
-      vyuziti: vyuziti.rows
+      vyuziti: vyuziti.rows,
+      zobrazeniStromecku: zobrazeni.rows[0]
     });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });

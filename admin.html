@@ -892,6 +892,9 @@ tr:hover td{background:var(--cream)}
           <button class="refresh-btn" onclick="loadStromecek()">↻ Obnovit</button>
         </div>
       </div>
+      <div class="stats-grid" style="grid-template-columns:repeat(1,1fr);max-width:260px;margin-bottom:14px">
+        <div class="stat-card"><div class="stat-label">📱 Načtení stránky stromecek.html</div><div class="stat-value" id="stromecekPocetZobrazeni">—</div></div>
+      </div>
       <div id="stromecekAkce"><div class="loading">Načítám...</div></div>
       <div class="table-wrap">
         <div class="table-header"><h3>📋 Rezervace a poukazy se slevou</h3></div>
@@ -3288,6 +3291,8 @@ async function smazatRezervaci(id, stav, uhrazeno) {
 async function loadStromecek() {
   try {
     const d = await adminFetch(API + '/admin/promo').then(r => r.json());
+    const z = d.zobrazeniStromecku || {};
+    document.getElementById('stromecekPocetZobrazeni').textContent = (z.pocet || 0) + '×' + (z.prvni ? ' (od ' + new Date(z.prvni).toLocaleDateString('cs-CZ') + ')' : '');
     const datumCas = v => v ? new Date(v).toLocaleString('cs-CZ', { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
     const naDatum = v => v ? new Date(v).toLocaleDateString('sv-SE', { timeZone: 'Europe/Prague' }) : '';
     const akceAktivni = d.akce.filter(a => !a.kod.startsWith('TEST-'));

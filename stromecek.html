@@ -393,6 +393,10 @@
     // Server (Render) — stejná adresa jako v index.html
     const API = 'https://masazealesa.onrender.com/api';
 
+    // Počítadlo pro majitelku (kolikrát bylo QR na stromečku rozkliknuté) —
+    // jedno tiché volání při načtení stránky, nic se na stránce neprojeví.
+    fetch(API + '/stromecek/zobrazeni', { method: 'POST' }).catch(() => {});
+
     // --- stav akce a kód ze serveru ---
     // Kód se vrací jen během akce, takže před 30. 11. není nikde vidět.
     // Server na Renderu po nečinnosti „usne“ a první načtení trvá déle.
