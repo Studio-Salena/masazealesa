@@ -48,6 +48,16 @@ function posunDnu(pocetDni) {
   d.setDate(d.getDate() + pocetDni);
   return d.toISOString().slice(0, 10);
 }
+// Vyzvednutí poukazu z webu musí padnout na čtvrtek (viz POST
+// /api/poukazy/zadost) — najde nejbližší čtvrtek aspoň "minDni" dní dopředu.
+// Počítá se čistě v UTC (Date.UTC/getUTCDay), ať sedí s tím, jak server.js
+// den v týdnu kontroluje (datum bez složky času se parsuje jako UTC půlnoc).
+function nejblizsiCtvrtek(minDni) {
+  const ted = new Date();
+  let ms = Date.UTC(ted.getUTCFullYear(), ted.getUTCMonth(), ted.getUTCDate() + minDni);
+  while (new Date(ms).getUTCDay() !== 4) ms += 86400000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
 // Zrcadlová kopie filtru "brzy expiruje" z GET /admin/prehled (server.js,
 // POUKAZ_BRZY_EXPIRUJE_DNI=30) — stejný princip jako jePoukazSkutecneAktivniZrcadlo
 // výš: ověřuje hraniční chování (29/30/31 dní) bez závislosti na tom, v jakém
@@ -756,7 +766,7 @@ async function main() {
       // u žádosti z webu — musí se uložit na žádosti, přenést se na skutečný
       // poukaz při schválení a neplatné datum musí být odmítnuto.
       const emailV = 'test-sablona-vanocni-' + Date.now() + '@example.invalid';
-      const terminV = posunDnu(5);
+      const terminV = nejblizsiCtvrtek(5);
       const vV = await zadost({ hodnota: 500, kupujici_jmeno: 'TEST-SABLONA (smazat)', kupujici_email: emailV, kupujici_telefon: '602123456', zpusob_platby: 'pri_prevzeti', sablona: 'vanocni', vyzvednuti_termin: terminV });
       assert.equal(vV.status, 200, 'Žádost s vánoční šablonou selhala: ' + JSON.stringify(vV.data));
       assert.equal(vV.data.zadost.sablona, 'vanocni', 'Žádost měla uložit sablona="vanocni"');

@@ -1861,7 +1861,8 @@
       </div>
       <div class="form-field">
         <label for="pkVyzvednuti">Kdy chcete poukaz vyzvednout</label>
-        <input type="date" id="pkVyzvednuti" class="form-input">
+        <input type="date" id="pkVyzvednuti" class="form-input" onchange="pkOveritVyzvednuti()">
+        <small style="color:var(--text-light);font-size:0.78rem">Vyzvednutí je možné jen ve čtvrtek od 16:00.</small>
       </div>
       <div class="form-field">
         <label for="pkJmeno">Vaše jméno*</label>
@@ -2803,6 +2804,17 @@ function pkVybratPlatbu(zpusob, btn) {
 function pkVybratSablonu(klic, btn) {
   pkVybranaSablona = klic;
   pkOznacitTlacitko('pkSablonaSlots', btn);
+}
+// Vyzvednutí poukazu je možné jen ve čtvrtek od 16:00 (viz i server.js
+// POST /api/poukazy/zadost, kde se den v týdnu kontroluje znovu). Zadané
+// datum je čisté "YYYY-MM-DD" — new Date(...) ho parsuje jako UTC půlnoc,
+// takže getUTCDay() dá správný den bez ohledu na časové pásmo prohlížeče.
+function pkOveritVyzvednuti() {
+  const pole = document.getElementById('pkVyzvednuti');
+  if (pole.value && new Date(pole.value).getUTCDay() !== 4) {
+    alert('Vyzvednutí poukazu je možné jen ve čtvrtek od 16:00 — vyberte prosím některý čtvrtek.');
+    pole.value = '';
+  }
 }
 function pkVybratDoruceni(klic, btn) {
   pkVybranyZpusobDoruceni = klic;
