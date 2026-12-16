@@ -1663,20 +1663,15 @@ app.post('/api/poukazy/zadost', async (req, res) => {
   // PDF. Cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'osobne'.
   const doruceniKUlozeni = zpusob_doruceni === 'email' ? 'email' : 'osobne';
   // Termín vyzvednutí je čistě informativní přání zákaznice (nerezervuje žádný
-  // reálný časový slot v rezervačním systému) — nepovinné. Vyzvedávání
-  // poukazů probíhá jen ve čtvrtek od 16:00 (viz index.html), proto se tu
-  // kontroluje i den v týdnu, ne jen platnost data. getUTCDay() záměrně, ne
-  // getDay() — datum je čisté "YYYY-MM-DD" bez složky času, takže se parsuje
-  // jako UTC půlnoc; getUTCDay() dá vždy správný den bez ohledu na časové
-  // pásmo serveru.
+  // reálný časový slot v rezervačním systému) — nepovinné, jen formální
+  // kontrola platného data. Den v týdnu je libovolný, vyzvedávání probíhá
+  // každý den od 17:00 do 19:00 (viz index.html) — to je jen hodinové okno
+  // mimo tenhle systém, žádný den v týdnu se tu proto nekontroluje.
   let vyzvednutiKUlozeni = null;
   if (vyzvednuti_termin) {
     const datumVyzvednuti = new Date(vyzvednuti_termin);
     if (Number.isNaN(datumVyzvednuti.getTime())) {
       return res.status(400).json({ chyba: 'Zadejte prosím platné datum vyzvednutí, nebo pole nechte prázdné.' });
-    }
-    if (datumVyzvednuti.getUTCDay() !== 4) {
-      return res.status(400).json({ chyba: 'Vyzvednutí poukazu je možné jen ve čtvrtek od 16:00 — vyberte prosím některý čtvrtek, nebo pole nechte prázdné.' });
     }
     vyzvednutiKUlozeni = vyzvednuti_termin;
   }
