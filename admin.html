@@ -1129,6 +1129,10 @@ tr:hover td{background:var(--cream)}
         <div class="table-header"><h3>Stav evidence tržeb</h3></div>
         <div style="padding:16px" id="eetStavObsah">Načítám…</div>
       </div>
+      <div class="table-wrap" style="margin-top:16px">
+        <div class="table-header"><h3>Čeká na dořešení kontaktnosti</h3></div>
+        <div style="padding:16px" id="eetNevyreseneObsah">Načítám…</div>
+      </div>
     </div>
 
   </div>
@@ -1263,6 +1267,7 @@ tr:hover td{background:var(--cream)}
     <div class="form-group" id="npKontaktniWrap">
       <label>Platba proběhla</label>
       <select id="npKontaktni">
+        <option value="" selected disabled>— vyberte —</option>
         <option value="ano">🏠 Osobně v salonu</option>
         <option value="ne">📡 Na dálku</option>
       </select>
@@ -1292,6 +1297,7 @@ tr:hover td{background:var(--cream)}
     <div class="form-group">
       <label>Platba proběhla</label>
       <select id="ppKontaktni">
+        <option value="" selected disabled>— vyberte —</option>
         <option value="ano">🏠 Osobně v salonu</option>
         <option value="ne">📡 Na dálku</option>
       </select>
@@ -1500,6 +1506,7 @@ tr:hover td{background:var(--cream)}
         <input type="number" id="dmCastka" min="1" style="width:100px;border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px">
         <span style="font-size:0.8rem;color:var(--text-light)">Kč</span>
         <select id="dmKontaktni" style="border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px">
+          <option value="" selected disabled>— vyberte —</option>
           <option value="ano">🏠 Osobně v salonu</option>
           <option value="ne">📡 Na dálku</option>
         </select>
@@ -2575,6 +2582,34 @@ async function loadEet() {
   } catch (e) {
     el.innerHTML = '<span style="color:#c0392b">Načtení stavu EET se nepodařilo.</span>';
   }
+  nacistEetNevyresene();
+}
+// EET Etapa 1 — platby, u kterých backend nemohl sám rozhodnout kontaktnost
+// (viz urcitKontaktniProEet v server.js); admin je tu ručně dořeší.
+async function nacistEetNevyresene() {
+  const el = document.getElementById('eetNevyreseneObsah');
+  el.innerHTML = 'Načítám…';
+  try {
+    const seznam = await adminFetch(API + '/admin/eet/nevyresene-kontaktnosti').then(r => r.json());
+    if (!seznam.length) { el.innerHTML = '<span style="color:var(--text-light)">Žádné čekající položky.</span>'; return; }
+    el.innerHTML = seznam.map(p => `
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--tan-light)">
+        <span>${escapeHtml(p.zdroj_typ)} #${p.zdroj_id} · ${Number(p.castka).toLocaleString('cs-CZ')} Kč · ${new Date(p.dat_trzby).toLocaleDateString('cs-CZ')}</span>
+        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, true)">✅ Byla kontaktní</button>
+        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, false)">🚫 Nebyla kontaktní</button>
+      </div>`).join('');
+  } catch (e) {
+    el.innerHTML = '<span style="color:#c0392b">Načtení se nepodařilo.</span>';
+  }
+}
+async function vyresitEetNevyresenou(id, kontaktni) {
+  const poznamka = prompt('Nepovinná poznámka k dořešení:', '') || '';
+  try {
+    const res = await adminFetch(API + '/admin/eet/nevyresene-kontaktnosti/' + id + '/vyresit', { method: 'POST', body: JSON.stringify({ kontaktni, poznamka }) });
+    const data = await res.json();
+    if (!res.ok) { alert(data.chyba || 'Dořešení se nepodařilo.'); return; }
+    nacistEetNevyresene();
+  } catch (e) { alert('Nejde se připojit k serveru.'); }
 }
 function vykreslitEetStav(s) {
   const aktivni = s.zapnuta && !s.pozastaveno;
@@ -2859,14 +2894,20 @@ function vykreslitRezervace(filtr) {
   }).join('');
 }
 const platbaZpusobLabel = { hotove: 'Hotově', kartou: 'Kartou', online: 'Online', qr: 'QR kód', prevodem: 'Převodem', poukaz: 'Poukaz' };
-// Krok 2 — jen PŘEDVYPLNĚNÍ návrhu podle zvolené metody (hotove/kartou/qr →
-// osobně v salonu, prevodem/online → na dálku); uživatel to vždy může ručně
-// přepsat, server žádný odhad sám nikdy nedělá (viz jeKontaktniPlatbaPlatna
-// v server.js) — tahle funkce je čistě pohodlí pro vyplňování formuláře.
+// Krok 2 / EET Etapa 1 — PŘEDVYPLNĚNÍ návrhu jen tam, kde je metoda
+// jednoznačná (hotove/kartou → vždy osobně, prevodem/online → vždy na
+// dálku); uživatel to vždy může ručně přepsat, server žádný odhad sám
+// nikdy nedělá (viz jeKontaktniPlatbaPlatna/urcitKontaktniProEet v
+// server.js). "qr" se NEPŘEDVYPLŇUJE vůbec — může jít stejně dobře o platbu
+// přímo v salonu jako o QR odeslané/zaplacené na dálku (např. u poukazů
+// vyřízených na dálku) — tichá nesprávná předvolba by tu reálně hrozila.
 function prednastavitKontaktniPlatbu(zpusobId, kontaktniId, varovaniId) {
   const zpusob = document.getElementById(zpusobId)?.value;
   const kontaktniSelect = document.getElementById(kontaktniId);
-  if (kontaktniSelect) kontaktniSelect.value = (zpusob === 'prevodem' || zpusob === 'online') ? 'ne' : 'ano';
+  if (kontaktniSelect) {
+    kontaktniSelect.value = (zpusob === 'hotove' || zpusob === 'kartou') ? 'ano'
+      : (zpusob === 'prevodem' || zpusob === 'online') ? 'ne' : '';
+  }
   const varovani = varovaniId ? document.getElementById(varovaniId) : null;
   if (varovani) varovani.style.display = zpusob === 'prevodem' ? '' : 'none';
 }
@@ -2958,6 +2999,7 @@ function vykreslitDetailRezervace(r) {
         <input type="number" id="platbaCastka" value="${zbyva}" min="1" max="${zbyva}" style="width:100px;border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px">
         <span style="font-size:0.8rem;color:var(--text-light)">Kč</span>
         <select id="platbaKontaktni" style="border:1px solid var(--tan-light);border-radius:6px;padding:6px 8px">
+          <option value="" selected disabled>— vyberte —</option>
           <option value="ano">🏠 Osobně v salonu</option>
           <option value="ne">📡 Na dálku</option>
         </select>
@@ -3107,6 +3149,7 @@ const zpIdempotence = {};
 async function zaznamenatPlatbu(id, btn) {
   const castka = Number(document.getElementById('platbaCastka').value);
   const zpusob_platby = document.getElementById('platbaZpusob').value;
+  if (!document.getElementById('platbaKontaktni').value) { alert('Vyberte prosím, jestli platba proběhla osobně v salonu, nebo na dálku.'); return; }
   const kontaktni_platba = document.getElementById('platbaKontaktni').value === 'ano';
   if (!castka || castka <= 0) { alert('Zadejte prosím kladnou částku.'); return; }
   if (btn && btn.disabled) return; // dvojité kliknutí/odeslání se ignoruje
@@ -3292,6 +3335,7 @@ async function dokoncitMasazOdeslat() {
       if (!castka || castka <= 0) { msg.innerHTML = '<div class="error-msg">Zadejte prosím kladnou částku.</div>'; btn.disabled = false; return; }
       if (castka > zbyva) { msg.innerHTML = '<div class="error-msg">Částka převyšuje zbývající dluh (zbývá ' + zbyva.toLocaleString('cs-CZ') + ' Kč).</div>'; btn.disabled = false; return; }
       const zpusob_platby = document.getElementById('dmZpusob').value;
+      if (!document.getElementById('dmKontaktni').value) { msg.innerHTML = '<div class="error-msg">Vyberte prosím, jestli platba proběhla osobně v salonu, nebo na dálku.</div>'; btn.disabled = false; return; }
       const kontaktni_platba = document.getElementById('dmKontaktni').value === 'ano';
       // Klíč se generuje JEDNOU za pokus a při opakování (po chybě kroku 2
       // nebo po chybě spojení v tomhle kroku) se posílá STEJNÝ — server tak
@@ -3602,8 +3646,9 @@ function otevritPotvrzeniPlatbyPoukazu(id, mod) {
 }
 async function potvrditPlatbuPoukazuOdeslat() {
   const zpusob_platby = document.getElementById('ppPoukazZpusob').value;
-  const kontaktni_platba = document.getElementById('ppKontaktni').value === 'ano';
   const msg = document.getElementById('ppPoukazMsg');
+  if (!document.getElementById('ppKontaktni').value) { msg.innerHTML = '<div class="error-msg">Vyberte prosím, jestli platba proběhla osobně v salonu, nebo na dálku.</div>'; return; }
+  const kontaktni_platba = document.getElementById('ppKontaktni').value === 'ano';
   const url = ppPoukazMod === 'historicka'
     ? API + '/admin/poukazy/' + ppPoukazId + '/doplnit-historickou-platbu'
     : API + '/admin/poukazy/' + ppPoukazId + '/potvrdit-platbu';
@@ -3801,6 +3846,7 @@ async function vydatPoukaz() {
     body.zaplaceno = document.getElementById('npZaplaceno').value === '1';
     if (body.zaplaceno) {
       body.zpusob_platby = document.getElementById('npZpusobPlatby').value;
+      if (!document.getElementById('npKontaktni').value) { msg.innerHTML = '<div class="error-msg">Vyberte prosím, jestli platba proběhla osobně v salonu, nebo na dálku.</div>'; return; }
       body.kontaktni_platba = document.getElementById('npKontaktni').value === 'ano';
     }
   }

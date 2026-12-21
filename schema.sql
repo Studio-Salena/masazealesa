@@ -780,6 +780,27 @@ create table if not exists evidovana_trzba_zdroje (
   unique (zdroj_typ, zdroj_id)
 );
 
+-- EET Etapa 1 (kontaktní platby) — platba se skutečně NEurčenou kontaktností
+-- (chybějící/neplatná kontaktni_platba; hotovost sem nikdy nepatří, ta je
+-- vždy kontaktní) čeká tady na ruční dořešení adminem, místo aby se tiše
+-- zaevidovala jako kontaktní. UNIQUE(zdroj_typ, zdroj_id) — stejná ochrana
+-- proti duplicitě jako evidovana_trzba_zdroje výš, nezávislá na ní (jde
+-- o navzájem vylučující se stavy: buď je zdroj rovnou zaevidovaný, nebo
+-- čeká tady na dořešení, nikdy obojí).
+create table if not exists eet_nevyresena_kontaktnost (
+  id serial primary key,
+  zdroj_typ text not null check (zdroj_typ in ('platba','poukaz','poukaz_historie','prodej','prodej_produktu')),
+  zdroj_id integer not null,
+  castka numeric not null,
+  smer text not null check (smer in ('prijem','storno')),
+  dat_trzby timestamptz not null,
+  zjisteno_kdy timestamptz not null default now(),
+  vyreseno_kdy timestamptz,
+  vyreseno_kontaktni boolean,
+  vyreseno_poznamka text,
+  unique (zdroj_typ, zdroj_id)
+);
+
 -- Každý JEDNOTLIVÝ pokus o odeslání (ne jen poslední) — nové uuid_zpravy
 -- při každém pokusu (vyžaduje to spec), ale identita tržby (porad_cis atd.
 -- na evidovana_trzba) zůstává stejná, takže opakování po nejistém doručení

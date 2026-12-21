@@ -73,6 +73,18 @@ const ZPUSOBY_PLATBY_PRODUKT = ['hotove', 'kartou', 'online'];
 function jeKontaktniPlatbaPlatna(hodnota) {
   return hodnota === true || hodnota === false;
 }
+// EET Etapa 1 — skutečné evidenční rozhodnutí (na rozdíl od prednastavitKontaktniPlatbu
+// v adminu, což je jen předvyplnění formuláře, ne důkaz). Hotovost řešena
+// SAMOSTATNĚ — v salonu jde platba vždy z ruky do ruky, bez ohledu na to, co
+// je (ne)uložené v kontaktni_platba. Jinak se použije jen skutečně uložená
+// hodnota pole; chybějící/neplatná (NULL) NIKDY není automaticky kontaktní —
+// vrací se zvláštní stav 'nevyreseno' k ručnímu dořešení (viz
+// eet_nevyresena_kontaktnost), ne tiché defaultování na "ano".
+function urcitKontaktniProEet(zpusobPlatby, kontaktniPlatba) {
+  if (zpusobPlatby === 'hotove') return true;
+  if (kontaktniPlatba === true || kontaktniPlatba === false) return kontaktniPlatba;
+  return 'nevyreseno';
+}
 const EMAIL_MAJITELKY = 'info@masazealesa.cz'; // kam chodí upozornění na novou rezervaci / žádost o poukaz z webu
 
 // Fáze 7G.3 — bezpečnostní limit na jedno spuštění POST /api/admin/retence/apply,
@@ -2451,13 +2463,57 @@ function ziskatProdukcniEetOpts() {
 // Žádná zvláštní ochrana proti duplicitě tady není potřeba navíc — tu už
 // garantuje databázová funkce eet_zaevidovat_zdroj z Kroku 3a (unikátní
 // (zdroj_typ, zdroj_id) na evidovana_trzba_zdroje).
-async function zaevidovatEetZdroj(client, cfg, { pokladniUdalostId, smer, zdrojTyp, zdrojId, castka, datTrzby, urcenoCerpZuct = null, cerpZuct = null }) {
+//
+// EET Etapa 1 — nepovinný parametr "kontaktni" (výchozí true = beze změny
+// pro volající, co ho zatím nepředávají, např. čerpání poukazů/vratky —
+// ty řeší samostatná etapa). true → eviduje se jako dřív; false → podle
+// §6 ZEET se nekontaktní platba vůbec neeviduje (tiché "neeviduje", žádný
+// zápis); 'nevyreseno' (chybějící/neplatná hodnota kontaktni_platba) se
+// NIKDY automaticky nepovažuje za kontaktní — místo zápisu do evidovana_
+// trzba se založí (idempotentně, UNIQUE(zdroj_typ,zdroj_id)) čekající
+// záznam v eet_nevyresena_kontaktnost k ručnímu dořešení adminem.
+async function zaevidovatEetZdroj(client, cfg, { pokladniUdalostId, smer, zdrojTyp, zdrojId, castka, datTrzby, urcenoCerpZuct = null, cerpZuct = null, kontaktni = true }) {
   if (!cfg.zapnuta) return null;
+  if (kontaktni === false) return null;
+  if (kontaktni === 'nevyreseno') {
+    await client.query(
+      `INSERT INTO eet_nevyresena_kontaktnost (zdroj_typ, zdroj_id, castka, smer, dat_trzby)
+       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (zdroj_typ, zdroj_id) DO NOTHING`,
+      [zdrojTyp, zdrojId, castka, smer, datTrzby]
+    );
+    return null;
+  }
   const { rows: [vysledek] } = await client.query(
     `SELECT trzba_id, nove_zapocitano FROM eet_zaevidovat_zdroj($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
     [pokladniUdalostId, smer, zdrojTyp, zdrojId, castka, cfg.idJednotky, cfg.idPokl, datTrzby, urcenoCerpZuct, cerpZuct]
   );
   return vysledek;
+}
+
+// Ruční dořešení "nevyreseno" položky — buď se zpětně zaeviduje (kontaktni
+// skutečně byla ano), nebo se jen označí jako vyřešená bez evidence (ne).
+// Pod FOR UPDATE zámkem + kontrolou vyreseno_kdy IS NULL: dvojí vyřešení
+// stejné položky (souběh/dvojklik) je tím vyloučené, stejná ochrana proti
+// duplicitě jako u zaevidovatEetZdroj/eet_zaevidovat_zdroj výš.
+async function vyresitNevyresenouKontaktnost(client, id, kontaktniAno, poznamka) {
+  const { rows: [polozka] } = await client.query('SELECT * FROM eet_nevyresena_kontaktnost WHERE id = $1 FOR UPDATE', [id]);
+  if (!polozka) return { chyba: 'Položka nebyla nalezena.' };
+  if (polozka.vyreseno_kdy) return { chyba: 'Tahle položka už byla vyřešená.' };
+  let eetVysledek = null;
+  if (kontaktniAno) {
+    const cfg = await ziskatEetKonfiguraci(client);
+    eetVysledek = await zaevidovatEetZdroj(client, cfg, {
+      pokladniUdalostId: ziskatPokladniUdalostId(null),
+      smer: polozka.smer, zdrojTyp: polozka.zdroj_typ, zdrojId: polozka.zdroj_id,
+      castka: Number(polozka.castka), datTrzby: polozka.dat_trzby, kontaktni: true
+    });
+  }
+  await client.query(
+    `UPDATE eet_nevyresena_kontaktnost SET vyreseno_kdy = now(), vyreseno_kontaktni = $1, vyreseno_poznamka = $2 WHERE id = $3`,
+    [!!kontaktniAno, poznamka || null, id]
+  );
+  naplanovatOkamziteOdeslaniPoPlatbe(eetVysledek);
+  return { ok: true };
 }
 
 // ── Krok 3d: okamžité odeslání PO PLATBĚ (jen lokální TEST/mock — zadání) ──
@@ -2686,7 +2742,10 @@ app.patch('/api/admin/rezervace/:id/platba', async (req, res) => {
         zdrojTyp: 'platba',
         zdrojId: platbaRadek.id,
         castka: druh === 'vratka' ? -castkaNum : castkaNum,
-        datTrzby: platbaRadek.vytvoreno
+        datTrzby: platbaRadek.vytvoreno,
+        // Etapa 1 — kontaktnost řešíme jen u skutečného příjmu; vratky
+        // (storno) zůstávají mimo tuhle etapu (viz zadání), beze změny.
+        ...(druh !== 'vratka' ? { kontaktni: urcitKontaktniProEet(zpusob_platby, kontaktniPlatbaKUlozeni) } : {})
       });
     } else if (druh === 'vratka') {
       await eetVratkaJakoPoukazZatimNeevidovat();
@@ -3302,6 +3361,36 @@ app.post('/api/admin/eet/pozastavit', async (req, res) => {
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 
+// EET Etapa 1 — platby s nevyřešenou kontaktností (viz urcitKontaktniProEet/
+// zaevidovatEetZdroj výš), čekající na ruční dořešení adminem.
+app.get('/api/admin/eet/nevyresene-kontaktnosti', async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT * FROM eet_nevyresena_kontaktnost WHERE vyreseno_kdy IS NULL ORDER BY zjisteno_kdy`
+    );
+    res.json(rows);
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+app.post('/api/admin/eet/nevyresene-kontaktnosti/:id/vyresit', async (req, res) => {
+  const { kontaktni, poznamka } = req.body || {};
+  if (kontaktni !== true && kontaktni !== false) {
+    return res.status(400).json({ chyba: 'Zadejte prosím, jestli šlo o kontaktní platbu (ano/ne).' });
+  }
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const vysledek = await vyresitNevyresenouKontaktnost(client, req.params.id, kontaktni, poznamka);
+    if (vysledek.chyba) { await client.query('ROLLBACK'); return res.status(400).json(vysledek); }
+    await client.query('COMMIT');
+    res.json(vysledek);
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch {}
+    res.status(500).json({ chyba: e.message });
+  } finally {
+    client.release();
+  }
+});
+
 // -- E-mailové šablony (Fáze 9C) --
 // Vrátí všech 6 šablon — pro každou buď upravenou verzi z DB, nebo vestavěný
 // výchozí text (merge, ne jen to, co admin někdy uložil), plus metadata
@@ -3556,7 +3645,8 @@ app.post('/api/admin/poukazy', async (req, res) => {
         zdrojTyp: 'poukaz',
         zdrojId: poukaz.id,
         castka: Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0),
-        datTrzby: poukaz.zaplaceno_kdy
+        datTrzby: poukaz.zaplaceno_kdy,
+        kontaktni: urcitKontaktniProEet(zpusobPlatbyFinal, kontaktniPlatbaFinal)
       });
     }
 
@@ -3704,7 +3794,8 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
       zdrojTyp: 'poukaz',
       zdrojId: aktualizovany.id,
       castka: Number(aktualizovany.hodnota) - Number(aktualizovany.sleva_kc || 0),
-      datTrzby: aktualizovany.zaplaceno_kdy
+      datTrzby: aktualizovany.zaplaceno_kdy,
+      kontaktni: urcitKontaktniProEet(zpusob_platby, kontaktniPlatbaKUlozeni)
     });
     await client.query('COMMIT');
     naplanovatOkamziteOdeslaniPoPlatbe(eetVysledekZaevidovani);

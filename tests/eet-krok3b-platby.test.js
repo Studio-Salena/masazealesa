@@ -174,7 +174,10 @@ async function main() {
     const r = await vytvorRezervaci(polozka.id, '4-idempotence');
     const castka = Number(r.cena);
     const klic = require('crypto').randomUUID();
-    const telo = JSON.stringify({ castka, zpusob_platby: 'kartou', idempotency_klic: klic });
+    // EET Etapa 1 — kontaktni_platba musí být výslovná (jinak "nevyreseno"
+    // a žádný EET zdroj nevznikne vůbec); tenhle scénář testuje idempotenci,
+    // ne dořešování kontaktnosti, proto ji posíláme rovnou jako jistou.
+    const telo = JSON.stringify({ castka, zpusob_platby: 'kartou', kontaktni_platba: true, idempotency_klic: klic });
     const res1 = await adminFetch(`/admin/rezervace/${r.id}/platba`, { method: 'PATCH', body: telo });
     assert.equal(res1.status, 200, '4a) první požadavek musí uspět: ' + JSON.stringify(await res1.json().catch(() => ({}))));
     // Retry STEJNÉHO požadavku (simulace opakování po výpadku spojení)
