@@ -578,6 +578,17 @@ tr:hover td{background:var(--cream)}
         <div class="stat-card"><div class="stat-label">Počet vydaných</div><div class="stat-value" id="poukazyPocet">—</div></div>
         <div class="stat-card"><div class="stat-label">Plně využité</div><div class="stat-value" id="poukazyVyuzite">—</div></div>
       </div>
+      <div class="table-wrap" style="margin-bottom:18px">
+        <div class="table-header"><h3>🎁 Prodej dárkových poukazů</h3></div>
+        <div style="padding:16px">
+          <p id="prRezimInfo" style="margin:0 0 10px;font-weight:600">Načítám…</p>
+          <div class="rez-slots" id="prRezimTlacitka" style="justify-content:flex-start">
+            <button type="button" class="rez-slot-btn" onclick="prNastavitRezim('bezny')">🤝 Běžný</button>
+            <button type="button" class="rez-slot-btn" onclick="prNastavitRezim('elektronicky')">📧 Jen elektronicky</button>
+            <button type="button" class="rez-slot-btn" onclick="prNastavitRezim('pozastaveno')">⛔ Pozastaveno</button>
+          </div>
+        </div>
+      </div>
       <div class="table-wrap">
         <div class="table-header"><h3>🖼️ Vzhled poukazu</h3></div>
         <div style="padding:16px;display:flex;gap:28px;flex-wrap:wrap">
@@ -1895,7 +1906,7 @@ function showPage(name, el) {
   if (el) el.classList.add('active');
   if (name === 'prehled') loadPrehled();
   if (name === 'rezervace') loadRezervace();
-  if (name === 'poukazy') loadPoukazy();
+  if (name === 'poukazy') { loadPoukazy(); nacistRezimPoukazu(); }
   if (name === 'zakaznici') loadZakaznici();
   if (name === 'odstoupeni') loadOdstoupeni();
   if (name === 'newsletter') loadNewsletter();
@@ -3973,11 +3984,37 @@ function vykreslitStavOdeslaniEmailem(p) {
     info.textContent = '';
     return;
   }
+  // Prodaný a dosud nezaplacený poukaz se e-mailem posílat nesmí (viz stejná
+  // kontrola na serveru) — darované poukazy (ucel !== 'prodej') tím omezené nejsou.
+  if (p.ucel === 'prodej' && p.stav_uhrady === 'nezaplaceno') {
+    btn.disabled = true;
+    btn.title = 'Poukaz ještě není zaplacený.';
+    info.textContent = '⚠️ Nezaplaceno — nejdřív potvrďte platbu, pak půjde odeslat e-mailem.';
+    return;
+  }
   btn.disabled = false;
   btn.title = '';
   info.textContent = p.odeslano_emailem_kdy
     ? '✅ Odesláno e-mailem ' + new Date(p.odeslano_emailem_kdy).toLocaleString('cs-CZ')
     : (p.zpusob_doruceni === 'email' ? '📧 Klientka chce poukaz e-mailem — zatím neodesláno.' : '');
+}
+
+// ── Prodej dárkových poukazů — režim ──
+async function nacistRezimPoukazu() {
+  try {
+    const d = await adminFetch(API + '/admin/poukazy/rezim').then(r => r.json());
+    const popisky = { bezny: '🤝 Běžný', elektronicky: '📧 Jen elektronicky', pozastaveno: '⛔ Pozastaveno' };
+    document.getElementById('prRezimInfo').textContent = 'Aktuálně platí: ' + (popisky[d.rezim] || d.rezim);
+    document.querySelectorAll('#prRezimTlacitka .rez-slot-btn').forEach(b => b.classList.remove('selected'));
+    const i = ['bezny', 'elektronicky', 'pozastaveno'].indexOf(d.rezim);
+    if (i !== -1) document.querySelectorAll('#prRezimTlacitka .rez-slot-btn')[i].classList.add('selected');
+  } catch (e) { document.getElementById('prRezimInfo').textContent = 'Nepodařilo se načíst.'; }
+}
+async function prNastavitRezim(hodnota) {
+  try {
+    await adminFetch(API + '/admin/nastaveni/poukazy_rezim', { method: 'PUT', body: JSON.stringify({ hodnota }) });
+    await nacistRezimPoukazu();
+  } catch (e) { alert('Režim se nepodařilo změnit.'); }
 }
 async function zmenitSablonuPoukazu() {
   localStorage.setItem('poukazSablona', document.getElementById('ppSablona').value);
@@ -4194,6 +4231,7 @@ async function ulozitKartyJakoPdf(idElementu, nazevSouboru) {
 async function poslatPoukazEmailem() {
   const p = posledniPoukazy.find(x => x.id === aktualniPoukazId);
   if (!p || !p.kupujici_email) return;
+  if (p.ucel === 'prodej' && p.stav_uhrady === 'nezaplaceno') { alert('Poukaz ještě není zaplacený — nejdřív potvrďte platbu.'); return; }
   if (!confirm('Odeslat tento poukaz e-mailem na ' + p.kupujici_email + '? Přiloží se PDF poukazu a informační letáček.')) return;
   const btn = document.getElementById('ppPoslatEmailemBtn');
   btn.disabled = true;

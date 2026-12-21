@@ -960,6 +960,19 @@ function nacistPoukazInfoPdf() {
   return poukazInfoPdfCache || null;
 }
 
+// ── Prodej dárkových poukazů — režim ──────────────────────────────────────
+// Tři ruční režimy veřejné nabídky poukazů: 'bezny' (výchozí; osobní i
+// e-mailové doručení, libovolná platba), 'elektronicky' (jen doručení
+// e-mailem, jen platba na dálku — žádné osobní vyzvednutí) a 'pozastaveno'
+// (nové žádosti se vůbec nepřijímají). Čistě ruční přepínání admina přes
+// nastaveni.poukazy_rezim, žádné automatické/časované přepínání.
+const POUKAZY_REZIM_POVOLENE = ['bezny', 'elektronicky', 'pozastaveno'];
+async function ziskatEfektivniPoukazyRezim() {
+  const { rows } = await db.query("SELECT hodnota FROM nastaveni WHERE klic = 'poukazy_rezim'");
+  const hodnota = rows[0] ? rows[0].hodnota : 'bezny';
+  return POUKAZY_REZIM_POVOLENE.includes(hodnota) ? hodnota : 'bezny';
+}
+
 function formatDatumCz(datumIso) {
   const [rok, mesic, den] = datumIso.split('-');
   return `${Number(den)}. ${Number(mesic)}. ${rok}`;
@@ -1656,19 +1669,29 @@ app.post('/api/rezervace', async (req, res) => {
 // Žádost o dárkový poukaz z webového formuláře
 app.post('/api/poukazy/zadost', async (req, res) => {
   const { hodnota, poukaz_typ_id, kupujici_jmeno, kupujici_email, kupujici_telefon, pro_koho, vzkaz, konkretni_masaz, zpusob_platby, promo_kod, sablona, vyzvednuti_termin, zpusob_doruceni } = req.body || {};
+  // Vánoční režim prodeje — 'pozastaveno' nové žádosti vůbec nepřijímá;
+  // 'elektronicky' vynucuje e-mailové doručení bez osobního vyzvednutí (viz
+  // ziskatEfektivniPoukazyRezim výš), bez ohledu na to, co pošle klient.
+  const poukazyRezim = await ziskatEfektivniPoukazyRezim();
+  if (poukazyRezim === 'pozastaveno') {
+    return res.status(400).json({ chyba: 'Prodej dárkových poukazů je dočasně pozastaven.' });
+  }
   // Vzhled poukazu — jen tyto dvě hodnoty existují (viz nastaveni.poukaz_obrazek_<klic>
   // v adminu); cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'klasicky'.
   const sablonaKUlozeni = ['klasicky', 'vanocni'].includes(sablona) ? sablona : 'klasicky';
   // Doručení poukazu — osobní vyzvednutí (výchozí) nebo zaslání na e-mail jako
-  // PDF. Cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'osobne'.
-  const doruceniKUlozeni = zpusob_doruceni === 'email' ? 'email' : 'osobne';
+  // PDF. Cokoli jiné/chybějící tiše spadne na bezpečný výchozí 'osobne'. V
+  // elektronickém režimu je e-mailové doručení jediná možnost.
+  const doruceniKUlozeni = poukazyRezim === 'elektronicky' ? 'email' : (zpusob_doruceni === 'email' ? 'email' : 'osobne');
   // Termín vyzvednutí je čistě informativní přání zákaznice (nerezervuje žádný
   // reálný časový slot v rezervačním systému) — nepovinné, jen formální
   // kontrola platného data. Den v týdnu je libovolný, vyzvedávání probíhá
   // každý den od 17:00 do 19:00 (viz index.html) — to je jen hodinové okno
-  // mimo tenhle systém, žádný den v týdnu se tu proto nekontroluje.
+  // mimo tenhle systém, žádný den v týdnu se tu proto nekontroluje. V
+  // elektronickém režimu se osobní vyzvednutí vůbec nenabízí, termín se
+  // proto ignoruje, i kdyby ho klient (starý formulář v cache) přece jen poslal.
   let vyzvednutiKUlozeni = null;
-  if (vyzvednuti_termin) {
+  if (vyzvednuti_termin && poukazyRezim !== 'elektronicky') {
     const datumVyzvednuti = new Date(vyzvednuti_termin);
     if (Number.isNaN(datumVyzvednuti.getTime())) {
       return res.status(400).json({ chyba: 'Zadejte prosím platné datum vyzvednutí, nebo pole nechte prázdné.' });
@@ -1920,6 +1943,14 @@ app.get('/api/promo/stav', async (req, res) => {
       ...(stav === 'aktivni' ? { kod: a.kod } : {})
     });
   } catch (e) { console.error('GET /api/promo/stav selhalo:', e); res.status(500).json({ chyba: 'Interní chyba serveru.' }); }
+});
+
+// Veřejný stav vánočního režimu prodeje poukazů — index.html podle něj
+// skrývá/upravuje formulář (viz ziskatEfektivniPoukazyRezim výš).
+app.get('/api/poukazy/rezim', async (req, res) => {
+  try {
+    res.json({ rezim: await ziskatEfektivniPoukazyRezim() });
+  } catch (e) { res.status(500).json({ chyba: 'Interní chyba serveru.' }); }
 });
 
 // Počítadlo, kolikrát se načetla stránka stromecek.html (QR kód na stromečku
@@ -3131,6 +3162,13 @@ app.put('/api/admin/pracovni-doba/:den', async (req, res) => {
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 
+// Prodej dárkových poukazů — aktuální režim pro admin.
+app.get('/api/admin/poukazy/rezim', async (req, res) => {
+  try {
+    res.json({ rezim: await ziskatEfektivniPoukazyRezim() });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
 // -- Nastavení (klíč/hodnota) --
 app.get('/api/admin/nastaveni', async (req, res) => {
   try {
@@ -3151,6 +3189,9 @@ app.put('/api/admin/nastaveni/:klic', async (req, res) => {
   if (jeEetKlic(req.params.klic)) return res.status(403).json(CHYBA_EET_KLIC_ZAKAZAN);
   const { hodnota } = req.body || {};
   if (!hodnota) return res.status(400).json({ chyba: 'Chybí hodnota.' });
+  if (req.params.klic === 'poukazy_rezim' && !POUKAZY_REZIM_POVOLENE.includes(hodnota)) {
+    return res.status(400).json({ chyba: 'Neplatný režim poukazů — povoleno je bezny/elektronicky/pozastaveno.' });
+  }
   try {
     await db.query(
       'INSERT INTO nastaveni (klic, hodnota) VALUES ($1,$2) ON CONFLICT (klic) DO UPDATE SET hodnota = $2',
@@ -3704,6 +3745,12 @@ app.post('/api/admin/poukazy/:id/poslat-email', async (req, res) => {
     const { rows: [poukaz] } = await db.query('SELECT * FROM poukazy WHERE id = $1', [req.params.id]);
     if (!poukaz) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
     if (!poukaz.kupujici_email) return res.status(400).json({ chyba: 'Tento poukaz nemá uložený e-mail kupující.' });
+    // Prodaný a dosud nezaplacený poukaz se e-mailem posílat nesmí — platbu
+    // je potřeba nejdřív potvrdit. Darované poukazy (ucel !== 'prodej') a
+    // historické záznamy (stav_uhrady IS NULL) touto kontrolou omezené nejsou.
+    if (poukaz.ucel === 'prodej' && poukaz.stav_uhrady === 'nezaplaceno') {
+      return res.status(400).json({ chyba: 'Tento poukaz ještě nebyl zaplacen — nejdřív potvrďte platbu, pak ho půjde odeslat e-mailem.' });
+    }
 
     const pdfPoukazu = Buffer.from(pdfBase64.replace(/^data:application\/pdf;base64,/, ''), 'base64');
     const infoPdf = nacistPoukazInfoPdf();
