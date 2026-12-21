@@ -1060,7 +1060,7 @@ function emailSablona(telo) {
 const VYCHOZI_SABLONY = {
   prijata: {
     predmet: 'Rezervace přijata – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>děkuji za rezervaci. Přijala jsem ji a brzy vám ji telefonicky nebo e-mailem potvrdím.</p>
     <table class="rez-detail" width="100%" cellpadding="0" cellspacing="0">
       <tr><td>
@@ -1074,7 +1074,7 @@ const VYCHOZI_SABLONY = {
   },
   potvrzovaci: {
     predmet: 'Rezervace potvrzena – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>vaše rezervace je potvrzená — těším se na vaši návštěvu.</p>
     <table class="rez-detail" width="100%" cellpadding="0" cellspacing="0">
       <tr><td>
@@ -1094,7 +1094,7 @@ const VYCHOZI_SABLONY = {
   // i o pár hodin dopředu, ne celý den.
   pripomenka: {
     predmet: 'Připomínka rezervace – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>připomínám vaši blížící se rezervaci:</p>
     <table class="rez-detail" width="100%" cellpadding="0" cellspacing="0">
       <tr><td>
@@ -1108,7 +1108,7 @@ const VYCHOZI_SABLONY = {
   },
   recenze: {
     predmet: 'Jak jste byla spokojená? – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>děkuji, že jste včera navštívila můj salón. Budu moc ráda, když mi napíšete pár slov zpětné vazby nebo necháte recenzi.</p>
     <div class="btn-container">
       <a href="https://www.facebook.com/masazehasalova" class="btn">Napsat recenzi na Facebooku</a>
@@ -1117,7 +1117,7 @@ const VYCHOZI_SABLONY = {
   },
   zmena: {
     predmet: 'Rezervace změněna – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>vaše rezervace byla změněna. Nový termín:</p>
     <table class="rez-detail" width="100%" cellpadding="0" cellspacing="0">
       <tr><td>
@@ -1132,7 +1132,7 @@ const VYCHOZI_SABLONY = {
   },
   zruseni: {
     predmet: 'Rezervace zrušena – Masáže Alesa',
-    telo: `<h2>Dobrý den, {{jmeno}},</h2>
+    telo: `<h2>Dobrý den,</h2>
     <p>vaše rezervace byla zrušena:</p>
     <table class="rez-detail" width="100%" cellpadding="0" cellspacing="0">
       <tr><td>
