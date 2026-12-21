@@ -4236,21 +4236,34 @@ async function poslatPoukazEmailem() {
   const btn = document.getElementById('ppPoslatEmailemBtn');
   btn.disabled = true;
   const SIRKA_MM = 100, VYSKA_MM = 70, OKRAJ_MM = 10;
+  let pdfBase64;
   try {
     const karta = document.getElementById('poukazPrintCard');
     const { jsPDF } = window.jspdf;
     const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
     const canvas = await html2canvas(karta, { scale: 3, backgroundColor: '#ffffff' });
-    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', (210 - SIRKA_MM) / 2, OKRAJ_MM, SIRKA_MM, VYSKA_MM);
-    const pdfBase64 = pdf.output('datauristring').split('base64,')[1];
+    // JPEG kvalita 0.9 místo PNG — stejné scale:3 (čitelnost textu/kódu
+    // nedotčena), ale u fotografických šablon pozadí výrazně menší soubor,
+    // ať base64 spolehlivě nepřekročí limit 3 MB na POST /poslat-email (PNG
+    // dokázalo u některých šablon tenhle limit překročit → 413 bez JSON těla).
+    pdf.addImage(canvas.toDataURL('image/jpeg', 0.9), 'JPEG', (210 - SIRKA_MM) / 2, OKRAJ_MM, SIRKA_MM, VYSKA_MM);
+    pdfBase64 = pdf.output('datauristring').split('base64,')[1];
+  } catch (e) {
+    alert('Nepodařilo se vygenerovat PDF poukazu.');
+    btn.disabled = false;
+    return;
+  }
+  try {
     const res = await adminFetch(API + '/admin/poukazy/' + p.id + '/poslat-email', { method: 'POST', body: JSON.stringify({ pdfBase64 }) });
+    if (res.status === 413) { alert('PDF poukazu je příliš velké k odeslání (přes 3 MB) — zkuste to prosím znovu.'); return; }
     const data = await res.json().catch(() => ({}));
+    if (res.status === 502) { alert(data.chyba || 'E-mail se nepodařilo odeslat (chyba e-mailové služby).'); return; }
     if (!res.ok) { alert(data.chyba || 'E-mail se nepodařilo odeslat.'); return; }
     const idx = posledniPoukazy.findIndex(x => x.id === p.id);
     if (idx !== -1) posledniPoukazy[idx] = data.poukaz;
     vykreslitStavOdeslaniEmailem(data.poukaz);
   } catch (e) {
-    alert('E-mail se nepodařilo odeslat.');
+    alert('E-mail se nepodařilo odeslat (chyba sítě).');
   } finally {
     btn.disabled = false;
   }
