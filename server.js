@@ -3585,6 +3585,14 @@ app.patch('/api/admin/poukazy/:id/stav', async (req, res) => {
   const { stav } = req.body || {};
   if (!['aktivni', 'castecne_vyuzity', 'pouzity', 'zruseny'].includes(stav)) return res.status(400).json({ chyba: 'Neplatný stav.' });
   try {
+    const { rows: [existujici] } = await db.query('SELECT stav_uhrady, zustatek FROM poukazy WHERE id = $1', [req.params.id]);
+    if (!existujici) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
+    // Poukaz zneplatněný kvůli chybně potvrzené platbě (viz POST
+    // .../opravit-chybnou-platbu) je natrvalo uzavřený — žádná další změna
+    // stavu, ani zpětná aktivace, už není možná.
+    if (existujici.stav_uhrady === 'zruseno_chybna_platba') {
+      return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — stav už nelze měnit.' });
+    }
     // Etapa 2 (audit financnich toku) — zrušení poukazu s nevyčerpaným
     // zůstatkem, u kterého peníze buď skutečně přišly (stav_uhrady='zaplaceno'),
     // nebo nevíme jistě, že nepřišly (stav_uhrady IS NULL — historický poukaz),
@@ -3592,8 +3600,6 @@ app.patch('/api/admin/poukazy/:id/stav', async (req, res) => {
     // případ je stav_uhrady='nezaplaceno' — tam je jisté, že žádná hotovost
     // nepřišla, takže zrušení nic nevyžaduje.
     if (stav === 'zruseny') {
-      const { rows: [existujici] } = await db.query('SELECT stav_uhrady, zustatek FROM poukazy WHERE id = $1', [req.params.id]);
-      if (!existujici) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
       if (Number(existujici.zustatek) > 0 && existujici.stav_uhrady !== 'nezaplaceno') {
         return res.status(400).json({ chyba: `Tento poukaz má nevyčerpaný zůstatek ${existujici.zustatek} Kč a stav úhrady „${existujici.stav_uhrady || 'neznámý'}“. Zrušení je blokované, dokud nebude vyřešené vrácení peněz.` });
       }
@@ -3682,6 +3688,7 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
     if (!poukaz) { await client.query('ROLLBACK'); return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' }); }
     if (poukaz.ucel !== 'prodej') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Platbu lze potvrdit jen u prodaného poukazu.' }); }
     if (poukaz.stav_uhrady === 'zaplaceno') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Tento poukaz je už zaznamenaný jako zaplacený.' }); }
+    if (poukaz.stav_uhrady === 'zruseno_chybna_platba') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — platbu už nelze znovu potvrdit.' }); }
     const cisloParagonu = await pridelitCisloParagonu(client, new Date());
     const { rows: [aktualizovany] } = await client.query(
       `UPDATE poukazy SET stav_uhrady = 'zaplaceno', zpusob_platby = $1, zaplaceno_kdy = now(), zaplaceno_zpetne = false, kontaktni_platba = $3, cislo_paragonu = $4 WHERE id = $2 RETURNING *`,
@@ -3715,6 +3722,68 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
   }
 });
 
+// Oprava omylem potvrzené platby (peníze ve skutečnosti nepřišly) — jen pro
+// prodaný poukaz se stav_uhrady='zaplaceno', nevyčerpaný (žádné čerpání v
+// "platby", zůstatek == hodnota) a BEZ JAKÉHOKOLI záznamu v evidovana_trzba_
+// zdroje. Ta poslední podmínka platí bez ohledu na to, jestli je EET právě
+// teď zapnuté nebo ne (zaevidovaná tržba z minulosti, i při dnes vypnuté
+// evidenci, vyžaduje formální EET storno, ne tenhle endpoint). Nikdy nic
+// nemaže, nepřečísluje paragon ani nevytváří vratku — jen natrvalo uzavře
+// poukaz (stav='zruseny') a přepíše stav_uhrady na zvláštní hodnotu, která
+// se v GET /api/admin/ucetnictvi (ani nikde jinde) nikdy nepočítá jako
+// přijatá platba, se zachovanou auditní stopou (kdy, proč, jaký byl stav
+// předtím) a beze změny cislo_paragonu/zaplaceno_kdy/zpusob_platby.
+app.post('/api/admin/poukazy/:id/opravit-chybnou-platbu', async (req, res) => {
+  const { potvrzuji_ze_penize_neprisly, duvod } = req.body || {};
+  if (potvrzuji_ze_penize_neprisly !== true) {
+    return res.status(400).json({ chyba: 'Chybí výslovné potvrzení, že peníze nepřišly.' });
+  }
+  if (!duvod || !String(duvod).trim()) {
+    return res.status(400).json({ chyba: 'Zadejte prosím důvod opravy.' });
+  }
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [poukaz] } = await client.query('SELECT * FROM poukazy WHERE id = $1 FOR UPDATE', [req.params.id]);
+    if (!poukaz) { await client.query('ROLLBACK'); return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' }); }
+    if (poukaz.ucel !== 'prodej' || poukaz.stav_uhrady !== 'zaplaceno') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ chyba: 'Tenhle poukaz není prodaný a zaznamenaný jako zaplacený — opravu nelze použít.' });
+    }
+    const { rows: [cerpani] } = await client.query('SELECT count(*)::int AS pocet FROM platby WHERE poukaz_id = $1', [req.params.id]);
+    if (Number(poukaz.zustatek) !== Number(poukaz.hodnota) || cerpani.pocet > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ chyba: 'Poukaz má historii čerpání — opravu nelze použít, kontaktujte účetní.' });
+    }
+    const { rows: [eet] } = await client.query(
+      `SELECT count(*)::int AS pocet FROM evidovana_trzba_zdroje WHERE zdroj_typ = 'poukaz' AND zdroj_id = $1`,
+      [req.params.id]
+    );
+    if (eet.pocet > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ chyba: 'Tato platba je už zaevidovaná v EET — vyžaduje formální EET storno, ne tuhle opravu.' });
+    }
+    const { rows: [opraveny] } = await client.query(
+      `UPDATE poukazy SET
+         puvodni_stav_uhrady = stav_uhrady,
+         stav_uhrady = 'zruseno_chybna_platba',
+         stav = 'zruseny',
+         uzavreno_kdy = now(),
+         oprava_chybne_platby_kdy = now(),
+         oprava_chybne_platby_duvod = $1
+       WHERE id = $2 RETURNING *`,
+      [String(duvod).trim(), req.params.id]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, poukaz: opraveny });
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch {}
+    res.status(500).json({ chyba: e.message });
+  } finally {
+    client.release();
+  }
+});
+
 // Zaslání poukazu na dálku jako PDF e-mailem — klientka si místo osobního
 // vyzvednutí vybere doručení e-mailem (viz zpusob_doruceni). PDF kartičky
 // poukazu se renderuje KLIENTSKY (admin.html, stejné html2canvas/jsPDF jako
@@ -3734,6 +3803,9 @@ app.post('/api/admin/poukazy/:id/poslat-email', async (req, res) => {
     // historické záznamy (stav_uhrady IS NULL) touto kontrolou omezené nejsou.
     if (poukaz.ucel === 'prodej' && poukaz.stav_uhrady === 'nezaplaceno') {
       return res.status(400).json({ chyba: 'Tento poukaz ještě nebyl zaplacen — nejdřív potvrďte platbu, pak ho půjde odeslat e-mailem.' });
+    }
+    if (poukaz.stav_uhrady === 'zruseno_chybna_platba') {
+      return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — nelze ho odeslat e-mailem.' });
     }
 
     const pdfPoukazu = Buffer.from(pdfBase64.replace(/^data:application\/pdf;base64,/, ''), 'base64');

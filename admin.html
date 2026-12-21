@@ -3574,7 +3574,10 @@ const uhradaZpusobLabelKratky = { hotove: 'hotově', kartou: 'kartou', qr: 'QR',
 function vykreslitUhradaPoukazu(p) {
   if (p.ucel !== 'prodej') return '—';
   if (p.stav_uhrady === 'zaplaceno') {
-    return `<span class="badge badge-ok">✅ Zaplaceno</span><br><small>${escapeHtml(uhradaZpusobLabelKratky[p.zpusob_platby] || p.zpusob_platby || '')}${p.zaplaceno_zpetne ? ' · doplněno zpětně' : ''}</small>`;
+    return `<span class="badge badge-ok">✅ Zaplaceno</span><br><small>${escapeHtml(uhradaZpusobLabelKratky[p.zpusob_platby] || p.zpusob_platby || '')}${p.zaplaceno_zpetne ? ' · doplněno zpětně' : ''}</small><br><button class="btn btn-outline btn-sm" style="margin-top:4px" onclick="opravitChybnouPlatbuPoukazu(${p.id})">⚠️ Opravit chybnou platbu</button>`;
+  }
+  if (p.stav_uhrady === 'zruseno_chybna_platba') {
+    return `<span class="badge">⚠️ Zneplatněno (chybná platba)</span><br><small>${p.oprava_chybne_platby_kdy ? new Date(p.oprava_chybne_platby_kdy).toLocaleString('cs-CZ') : ''}</small>`;
   }
   if (p.stav_uhrady === 'nezaplaceno') {
     return `<span class="badge badge-cekajici">⏳ Nezaplaceno</span><br><button class="btn btn-primary btn-sm" onclick="otevritPotvrzeniPlatbyPoukazu(${p.id},'nova')">💳 Potvrdit platbu</button>`;
@@ -3613,6 +3616,26 @@ async function potvrditPlatbuPoukazuOdeslat() {
     closeModal('modalPotvrditPlatbuPoukazu');
     loadPoukazy();
   } catch (e) { msg.innerHTML = '<div class="error-msg">Nejde se připojit k serveru.</div>'; }
+}
+async function opravitChybnouPlatbuPoukazu(id) {
+  const p = posledniPoukazy.find(x => x.id === id);
+  if (!p) return;
+  const potvrzeni = confirm(
+    'POTVRZUJI, že peníze za poukaz ' + (p.kod || '') + ' (' + Number(p.hodnota).toLocaleString('cs-CZ') + ' Kč) ve skutečnosti NEPŘIŠLY ' +
+    'a platba byla potvrzena omylem.\n\nPoukaz bude natrvalo zneplatněn — nejde vrátit zpět. Pokračovat?'
+  );
+  if (!potvrzeni) return;
+  const duvod = prompt('Zadejte důvod opravy (pro auditní záznam):', 'Platba byla potvrzena omylem, peníze nedorazily.');
+  if (!duvod || !duvod.trim()) return;
+  try {
+    const res = await adminFetch(API + '/admin/poukazy/' + id + '/opravit-chybnou-platbu', {
+      method: 'POST',
+      body: JSON.stringify({ potvrzuji_ze_penize_neprisly: true, duvod: duvod.trim() })
+    });
+    const data = await res.json();
+    if (!res.ok) { alert(data.chyba || 'Opravu se nepodařilo provést.'); return; }
+    loadPoukazy();
+  } catch (e) { alert('Nejde se připojit k serveru.'); }
 }
 
 // -- Varianty poukazů (částka + platnost) --

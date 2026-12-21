@@ -200,15 +200,24 @@ create table if not exists poukazy (
   -- stav úhrady neznámý — NIKDY se nedosazuje automaticky, jen výslovnou
   -- jednotlivou akcí admina (PATCH .../potvrdit-platbu nebo
   -- .../doplnit-historickou-platbu).
-  stav_uhrady text check (stav_uhrady in ('zaplaceno','nezaplaceno')),
+  stav_uhrady text check (stav_uhrady in ('zaplaceno','nezaplaceno','zruseno_chybna_platba')),
   zaplaceno_kdy timestamptz, -- skutečné datum přijetí peněz (NE datum vyřízení žádosti/vytvoreno)
-  zaplaceno_zpetne boolean not null default false
+  zaplaceno_zpetne boolean not null default false,
     -- true = zaplaceno_kdy byl doplněn dodatečně pro starý historický poukaz
     -- (admin osobně potvrdila, že šlo o dávno proběhlou platbu), ne zaznamenán
     -- v okamžiku skutečné platby. Takový řádek se v GET /api/admin/ucetnictvi
     -- NIKDY nepočítá do kategorie B/F (mohl by jít o peníze už započítané v
     -- dávno uzavřené uzávěrce) a v kategorii C se počítá podle "vytvoreno",
     -- ne podle zaplaceno_kdy, aby se neposunul do jiného účetního období.
+  -- Oprava omylem potvrzené platby (viz POST .../opravit-chybnou-platbu,
+  -- migrace_oprava_chybne_platby.sql) — stav_uhrady='zruseno_chybna_platba'
+  -- natrvalo vyřadí poukaz ze statistik i z provozu (stav='zruseny'), ale
+  -- zachová auditní stopu: kdy k opravě došlo, proč, a jaký byl stav_uhrady
+  -- předtím (vždy 'zaplaceno'). cislo_paragonu/zaplaceno_kdy/zpusob_platby
+  -- se NIKDY nemění.
+  puvodni_stav_uhrady text,
+  oprava_chybne_platby_kdy timestamptz,
+  oprava_chybne_platby_duvod text
 );
 
 -- Fáze 6D: skutečná klientská entita s vlastním id — nahrazuje telefon jako
