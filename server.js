@@ -1186,18 +1186,6 @@ async function vykreslitEmail(klic, promenne, extraHtml = '') {
 // PO úspěšném uložení platby a nikdy nesmí ovlivnit odpověď endpointu ani
 // zablokovat/zrušit už uloženou platbu, i kdyby odeslání e-mailu selhalo
 // (stejný princip jako ostatní notifikační e-maily v appce).
-// Z celého jména (pole "Jméno a příjmení" z rezervačního formuláře) vytáhne
-// jen příjmení (poslední slovo) — pro oslovení "Dobrý den, paní {příjmení},".
-// Tenhle tvar se v češtině NESKLOŇUJE (na rozdíl od křestního jména v
-// oslovení, např. "Jano" místo "Jana" — to bychom spolehlivě automatizovat
-// nedokázaly, česká jména se skloňují nepravidelně), takže je bezpečný i
-// bez znalosti konkrétního jména. Jednoslovné/chybějící jméno → bez
-// příjmení (oslovení bez jména, ne nesmyslné "paní" s prázdným zbytkem).
-function ziskatPrijmeni(celeJmeno) {
-  const casti = String(celeJmeno || '').trim().split(/\s+/).filter(Boolean);
-  return casti.length > 1 ? casti[casti.length - 1] : null;
-}
-
 // Jedna sdílená číselná řada RRRRNNN (např. "2026001") napříč VŠEMI typy
 // příjmů (platby za rezervace, poukazy, prodejna, prodej produktů) i jejich
 // vratkami — viz migrace_cislovani_paragonu.sql. MUSÍ se volat uvnitř stejné
@@ -1220,10 +1208,8 @@ async function pridelitCisloParagonu(client, datum) {
 function odeslatUctenkuEmailem({ email, jmeno, polozky, castka, zpusobPlatby, cislo }) {
   if (!email) return;
   const zpusobLabel = { hotove: 'Hotově', kartou: 'Kartou', online: 'Online', qr: 'QR kódem', prevodem: 'Převodem', poukaz: 'Poukazem' }[zpusobPlatby] || zpusobPlatby;
-  const prijmeni = ziskatPrijmeni(jmeno);
-  const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
   const radky = polozky.map(p => `<tr><td style="padding:4px 0;color:#555">${p.label}</td><td style="padding:4px 0;text-align:right;white-space:nowrap">${p.hodnota}</td></tr>`).join('');
-  const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
+  const telo = `<h2>Dobrý den,</h2>
     ${cislo ? `<p style="font-size:0.85rem;color:#999;margin:-10px 0 14px">Paragon č. ${cislo}</p>` : ''}
     <p>děkuji za platbu. Tady je vaše účtenka:</p>
     <table width="100%" cellpadding="0" cellspacing="0" style="margin:12px 0">
@@ -1269,8 +1255,6 @@ async function vytvoritSpaydQrDataUrl(castka, zprava) {
 // Fire and forget — stejný princip jako výš (viz volání níž s .catch()).
 async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby, zpusobDoruceni) {
   if (!poukaz.kupujici_email) return;
-  const prijmeni = ziskatPrijmeni(poukaz.kupujici_jmeno);
-  const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
   const popisPredmetu = poukaz.konkretni_masaz
     ? `na masáž <strong>${poukaz.konkretni_masaz}</strong>`
     : `v hodnotě <strong>${Number(poukaz.hodnota).toLocaleString('cs-CZ')} Kč</strong>`;
@@ -1292,7 +1276,7 @@ async function odeslatPotvrzeniZadostiEmailem(poukaz, zpusobPlatby, zpusobDoruce
       zaveti;
   }
 
-  const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
+  const telo = `<h2>Dobrý den,</h2>
     <p>Vaši žádost o dárkový poukaz ${popisPredmetu}${poukaz.pro_koho ? ' pro ' + poukaz.pro_koho : ''} jsem přijala.</p>
     ${vyzvednutiRadek}
     ${platebniRadek}
@@ -3757,9 +3741,7 @@ app.post('/api/admin/poukazy/:id/poslat-email', async (req, res) => {
     const prilohy = [{ filename: 'poukaz-' + poukaz.kod + '.pdf', content: pdfPoukazu }];
     if (infoPdf) prilohy.push({ filename: 'info-k-poukazu.pdf', content: infoPdf });
 
-    const prijmeni = ziskatPrijmeni(poukaz.kupujici_jmeno);
-    const oslovovaciDoplnek = prijmeni ? `, paní ${prijmeni}` : '';
-    const telo = `<h2>Dobrý den${oslovovaciDoplnek},</h2>
+    const telo = `<h2>Dobrý den,</h2>
       <p>v příloze zasíláme váš dárkový poukaz (kód <strong>${poukaz.kod}</strong>), platný do <strong>${new Date(poukaz.platnost_do).toLocaleDateString('cs-CZ')}</strong>${infoPdf ? ', a k němu i informační letáček' : ''}.</p>
       <p>Kód poukazu si prosím uschovejte — kontrolujeme ho osobně při vaší návštěvě salonu.</p>
       <p style="font-size:0.85rem;color:#777">Alena Hasalová · Masáže Alesa · Včelín 1211, 768 24 Hulín · IČO: 03237885</p>
