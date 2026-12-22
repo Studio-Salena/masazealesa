@@ -2556,6 +2556,41 @@ async function vyresitNevyresenouKontaktnost(client, id, kontaktniAno, poznamka)
   return { ok: true };
 }
 
+// ── Krok 3e/Etapa 4: sestavení parametrů pro ODESLÁNÍ (ne evidenci) jedné
+// tržby — sdílené mezi okamžitým odesláním po platbě (níž) a ručním
+// opakováním z adminu (Etapa 4, POST .../trzby/:id/opakovat-odeslani), ať
+// obě cesty čtou STEJNOU konfiguraci STEJNÝM způsobem, ne dvě na sobě
+// nezávislé kopie, co by se časem mohly rozejít. Vrací null, pokud na
+// serveru chybí jak produkční certifikát (EET_CERT_PEM/EET_KEY_PEM), tak
+// kompletní lokální TEST/mock konfigurace (bezpečný no-op pro volajícího —
+// ten se musí sám rozhodnout, co s tím, tahle funkce nikdy nevyhazuje).
+async function ziskatEetOdesilaciOpty() {
+  const eetCfg = await ziskatEetKonfiguraci(db);
+  const { rows: maxRows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_max_pokusu'`);
+  const maxPokusu = Number(maxRows[0]?.hodnota) || 10;
+  const { REZIM } = require('./eet/playground-klient');
+
+  // Krok 3e — pokud je na serveru nastaven skutečný produkční certifikát,
+  // odesílá se OPRAVDU na produkci FS. Jinak (typicky TEST prostředí) se
+  // chová přesně jako dřív (Krok 3d) — jen lokální mock, no-op bez TEST
+  // konfigurace.
+  const produkcniOpts = ziskatProdukcniEetOpts();
+  if (produkcniOpts) {
+    return {
+      rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: true,
+      certificatePem: produkcniOpts.certificatePem, privateKeyPem: produkcniOpts.privateKeyPem,
+      eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem: produkcniOpts.duveryhodneKotvyPem, maxPokusu
+    };
+  }
+  const mockUrl = process.env.EET_TEST_MOCK_URL;
+  const certificatePem = process.env.EET_PLAYGROUND_CERT_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_CERT_PEM, 'utf8');
+  const privateKeyPem = process.env.EET_PLAYGROUND_KEY_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_KEY_PEM, 'utf8');
+  if (!mockUrl || !certificatePem || !privateKeyPem) return null; // chybí TEST konfigurace → no-op
+  const duveryhodnaKotvaPath = process.env.EET_TEST_DUVERYHODNA_KOTVA_PEM;
+  const duveryhodneKotvyPem = duveryhodnaKotvaPath ? [fs.readFileSync(duveryhodnaKotvaPath, 'utf8')] : [];
+  return { rezim: REZIM.LOCAL_MOCK, mockUrl, certificatePem, privateKeyPem, eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem, maxPokusu };
+}
+
 // ── Krok 3d: okamžité odeslání PO PLATBĚ (jen lokální TEST/mock — zadání) ──
 //
 // Záměrně VÍCE VRSTEV, co musí všechny platit, než se vůbec zkusí síťové
@@ -2565,12 +2600,10 @@ async function vyresitNevyresenouKontaktnost(client, id, kontaktniAno, poznamka)
 //      evidenční povinnost, ne opakování stejného zdroje)
 //   2) "eet_odesilani_pozastaveno" v nastaveni je výslovně 'false'
 //      (výchozí po migraci je 'true' — Krok 3a)
-//   3) EET_TEST_MOCK_URL je nastavené v prostředí (adresa lokálního mock
-//      serveru z eet/odesilaci-sluzba.js — NIKDY Playground/produkce,
-//      REZIM.LOCAL_MOCK to navíc vynucuje na úrovni klienta)
-//   4) EET_PLAYGROUND_CERT_PEM/EET_PLAYGROUND_KEY_PEM jsou nastavené (stejné
-//      proměnné jako u ručního ověřovacího pokusu, Krok 3c/3d — NIKDY natvrdo
-//      v kódu ani v databázi)
+//   3) ziskatEetOdesilaciOpty() výš vrátí nenulové opts — produkční
+//      certifikát, NEBO kompletní lokální TEST/mock konfigurace
+//      (EET_TEST_MOCK_URL + EET_PLAYGROUND_CERT_PEM/EET_PLAYGROUND_KEY_PEM,
+//      NIKDY natvrdo v kódu ani v databázi)
 // Bez i JEDNÉ z nich zůstává tahle funkce úplným no-op — to je výchozí stav
 // v každém reálném nasazení (produkce i TEST), dokud to někdo výslovně
 // nenastaví. Běží AŽ PO COMMITU platby (nikdy uvnitř stejné transakce) a
@@ -2582,40 +2615,61 @@ async function naplanovatOkamziteOdeslaniPoPlatbe(vysledekZaevidovani) {
     const { rows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_odesilani_pozastaveno'`);
     if (!rows[0] || rows[0].hodnota !== 'false') return; // výchozí: zapauzováno
 
-    const eetCfg = await ziskatEetKonfiguraci(db);
-    const { rows: maxRows } = await db.query(`SELECT hodnota FROM nastaveni WHERE klic = 'eet_max_pokusu'`);
-    const maxPokusu = Number(maxRows[0]?.hodnota) || 10;
-    const { odeslatIhned } = require('./eet/odesilaci-sluzba');
-    const { REZIM } = require('./eet/playground-klient');
+    const opts = await ziskatEetOdesilaciOpty();
+    if (!opts) return; // chybí jak produkční cert, tak TEST/mock konfigurace
 
-    // Krok 3e — pokud je na serveru nastaven skutečný produkční certifikát
-    // (EET_CERT_PEM/EET_KEY_PEM), odesílá se OPRAVDU na produkci FS. Jinak
-    // (typicky TEST prostředí, kde tyhle proměnné nikdy nejsou) se chová
-    // přesně jako dřív (Krok 3d) — jen lokální mock, no-op bez TEST konfigurace.
-    const produkcniOpts = ziskatProdukcniEetOpts();
-    let vysledek;
-    if (produkcniOpts) {
-      vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, {
-        rezim: REZIM.OFFICIAL_PRODUCTION, potvrzenoOdeslaniNaProdukci: true,
-        certificatePem: produkcniOpts.certificatePem, privateKeyPem: produkcniOpts.privateKeyPem,
-        eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem: produkcniOpts.duveryhodneKotvyPem, maxPokusu
-      });
-    } else {
-      const mockUrl = process.env.EET_TEST_MOCK_URL;
-      const certificatePem = process.env.EET_PLAYGROUND_CERT_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_CERT_PEM, 'utf8');
-      const privateKeyPem = process.env.EET_PLAYGROUND_KEY_PEM && fs.readFileSync(process.env.EET_PLAYGROUND_KEY_PEM, 'utf8');
-      if (!mockUrl || !certificatePem || !privateKeyPem) return; // chybí TEST konfigurace → no-op
-      const duveryhodnaKotvaPath = process.env.EET_TEST_DUVERYHODNA_KOTVA_PEM;
-      const duveryhodneKotvyPem = duveryhodnaKotvaPath ? [fs.readFileSync(duveryhodnaKotvaPath, 'utf8')] : [];
-      vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, {
-        rezim: REZIM.LOCAL_MOCK, mockUrl, certificatePem, privateKeyPem,
-        eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem, maxPokusu
-      });
-    }
+    const { odeslatIhned } = require('./eet/odesilaci-sluzba');
+    const vysledek = await odeslatIhned(db, vysledekZaevidovani.trzba_id, opts);
     console.log(`EET okamžité odeslání (trzba_id=${vysledekZaevidovani.trzba_id}):`, JSON.stringify({ zamceno: vysledek.zamceno, stav: vysledek.stav }));
   } catch (e) {
     console.error(`EET okamžité odeslání selhalo (trzba_id=${vysledekZaevidovani.trzba_id}), platba samotná zůstává zapsaná:`, e.message);
   }
+}
+
+// ── Etapa 4: dohled (expirace certifikátu, dlouhodobě nevyřízená/chybující
+// fronta) — bez opakovaného zahlcování (viz eet/dohled.js, eet_dohled_stav).
+// Ruční tlačítko v adminu i budoucí externí cron (zatím NEZALOŽENÝ, viz
+// GET /api/cron/eet-dohled níž) volají STEJNOU funkci, takže sdílí stejnou
+// anti-flood ochranu — dvojí spuštění nablízko sebe nepošle e-mail dvakrát.
+async function zkontrolovatEetDohled() {
+  const { rows } = await db.query(
+    `SELECT klic, hodnota FROM nastaveni WHERE klic IN ('eet_evidence_zapnuta','eet_odesilani_pozastaveno','eet_dohled_cert_dni','eet_dohled_fronta_hodin','eet_dohled_opakovat_hodin')`
+  );
+  const m = {};
+  rows.forEach(r => { m[r.klic] = r.hodnota; });
+  const cfg = { zapnuta: m.eet_evidence_zapnuta === 'true', pozastaveno: m.eet_odesilani_pozastaveno !== 'false' };
+
+  const produkcniOpts = ziskatProdukcniEetOpts();
+  let certifikat = null;
+  if (produkcniOpts) {
+    try {
+      const x509 = new crypto.X509Certificate(produkcniOpts.certificatePem);
+      certifikat = { platnyDo: x509.validTo };
+    } catch (e) {
+      certifikat = { chyba: e.message };
+    }
+  }
+
+  const { zkontrolovatAOdeslat } = require('./eet/dohled');
+  return zkontrolovatAOdeslat(db, {
+    certifikat, cfg,
+    prahDniCert: Number(m.eet_dohled_cert_dni) || 30,
+    prahHodinFronty: Number(m.eet_dohled_fronta_hodin) || 24,
+    opakovatHodin: Number(m.eet_dohled_opakovat_hodin) || 24,
+    odeslat: async ({ poslat, vyresene }) => {
+      const kriticke = poslat.some(x => x.zavaznost === 'kriticke');
+      const predmet = poslat.length ? `${kriticke ? '⚠️ ' : ''}EET — ${poslat.length} upozornění` : 'EET — vyřešeno';
+      const polozkyHtml = poslat.length
+        ? `<ul>${poslat.map(x => `<li><strong>${x.zavaznost === 'kriticke' ? 'KRITICKÉ' : 'Upozornění'}:</strong> ${x.text}</li>`).join('')}</ul>`
+        : '';
+      const vyreseneHtml = vyresene.length
+        ? `<p>Mezitím vyřešeno:</p><ul>${vyresene.map(d => `<li>${d.text}</li>`).join('')}</ul>`
+        : '';
+      const html = emailSablona(`<h2>${predmet}</h2>${polozkyHtml}${vyreseneHtml}<p style="color:#9a9a9a;font-size:0.82rem">Podrobnosti: administrace → EET.</p>`);
+      const ok = await odeslatEmail(EMAIL_MAJITELKY, predmet, html);
+      return { odeslano: ok };
+    }
+  });
 }
 
 // "pokladni_udalost_id" — jednoznačný identifikátor pokladní operace, podle
@@ -3379,10 +3433,18 @@ app.get('/api/admin/eet/stav', async (req, res) => {
       }
     }
 
+    // Etapa 4 — opravené statistiky: 'odeslano' je ve skutečnosti mrtvý stav
+    // (nikdy ho eet_zapsat_vysledek nezapisuje, synchronní tok jde rovnou na
+    // potvrzeno/chyba/nejiste), proto se dál neukazuje. Nově vidět i kolik
+    // SKUTEČNĚ potvrzených tržeb je (dřív ukazovalo vždycky 0) a kolik je
+    // "nejiste" (timeout/síťová chyba — čeká na doražení frontou, ne trvalá
+    // chyba) a "rucne_vyreseno" (admin to vyřešil mimo frontu).
     const { rows: [pocty] } = await db.query(
       `SELECT count(*) FILTER (WHERE stav_evidence = 'nova') AS ceka,
+              count(*) FILTER (WHERE stav_evidence = 'nejiste') AS nejiste,
               count(*) FILTER (WHERE stav_evidence = 'chyba') AS chyba,
-              count(*) FILTER (WHERE stav_evidence = 'odeslano') AS odeslano
+              count(*) FILTER (WHERE stav_evidence = 'potvrzeno') AS potvrzeno,
+              count(*) FILTER (WHERE stav_evidence = 'rucne_vyreseno') AS rucne_vyreseno
        FROM evidovana_trzba`
     );
 
@@ -3396,8 +3458,97 @@ app.get('/api/admin/eet/stav', async (req, res) => {
       maxPokusu: Number(m.eet_max_pokusu) || 10,
       certifikatNaServeru: !!produkcniOpts,
       certifikat,
-      trzby: { ceka: Number(pocty.ceka), chyba: Number(pocty.chyba), odeslano: Number(pocty.odeslano) }
+      trzby: {
+        ceka: Number(pocty.ceka),
+        nejiste: Number(pocty.nejiste),
+        chyba: Number(pocty.chyba),
+        potvrzeno: Number(pocty.potvrzeno),
+        rucneVyreseno: Number(pocty.rucne_vyreseno)
+      }
     });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// EET Etapa 4 — konkrétní tržby, které potřebují ruční pozornost (trvalá
+// chyba NEBO nejistý výsledek čekající na doražení frontou) — doplňuje
+// agregátní počty výš o to, KTERÉ konkrétní tržby za nimi stojí, s
+// posledním chybovým hlášením FS (eet_odeslani) a obchodními zdroji, co
+// za ně stojí, ať admin vidí, co se skutečně stalo, ne jen holé číslo.
+app.get('/api/admin/eet/problemove-trzby', async (req, res) => {
+  try {
+    const { rows } = await db.query(`
+      SELECT t.id, t.stav_evidence, t.celk_trzba, t.dat_trzby, t.vytvoreno, t.porad_cis,
+             t.rucni_reset_kdy, t.rucni_reset_poznamka,
+             posledni.chyba_kod, posledni.chyba_text, posledni.http_status, posledni.odeslano_kdy AS posledni_pokus_kdy,
+             zdroje.zdroje
+      FROM evidovana_trzba t
+      LEFT JOIN LATERAL (
+        SELECT chyba_kod, chyba_text, http_status, odeslano_kdy
+        FROM eet_odeslani WHERE evidovana_trzba_id = t.id ORDER BY odeslano_kdy DESC LIMIT 1
+      ) posledni ON true
+      LEFT JOIN LATERAL (
+        SELECT json_agg(json_build_object('zdroj_typ', z.zdroj_typ, 'zdroj_id', z.zdroj_id, 'castka', z.castka)) AS zdroje
+        FROM evidovana_trzba_zdroje z WHERE z.evidovana_trzba_id = t.id
+      ) zdroje ON true
+      WHERE t.stav_evidence IN ('chyba','nejiste')
+      ORDER BY t.vytvoreno
+    `);
+    res.json(rows);
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// EET Etapa 4 — bezpečné ruční opakování odeslání JEDNÉ konkrétní tržby.
+// 'chyba' se nejdřív musí vědomě (s poznámkou) vrátit do fronty
+// (eet_znovu_zaradit_do_fronty — stejná funkce jako by použil budoucí
+// skript/worker, auditní stopa), 'nova'/'nejiste' už ve frontě jsou a jde
+// rovnou zkusit odeslat hned. Respektuje vypnuté/pozastavené EET — zjistí
+// se napřed (zkontrolovatPrepinaceOdesilani) a odesílání se jasně odmítne,
+// místo aby to zjistila až zpracovatZamcenouTrzbu obecnou výjimkou. Žádná
+// nová ochrana proti duplicitám navíc — používá PŘESNĚ stejné DB zamykání
+// (aktualni_pokus_id CAS) jako okamžité odeslání i záložní worker, takže
+// dvojí odeslání stejné tržby je vyloučené stejně jako všude jinde.
+app.post('/api/admin/eet/trzby/:id/opakovat-odeslani', async (req, res) => {
+  const { poznamka } = req.body || {};
+  try {
+    const { rows: [trzba] } = await db.query('SELECT stav_evidence FROM evidovana_trzba WHERE id = $1', [req.params.id]);
+    if (!trzba) return res.status(404).json({ chyba: 'Evidovaná tržba nebyla nalezena.' });
+
+    const { znovuZaraditDoFronty, odeslatIhned, zkontrolovatPrepinaceOdesilani } = require('./eet/odesilaci-sluzba');
+    const prepinace = await zkontrolovatPrepinaceOdesilani(db);
+    if (!prepinace.povoleno) {
+      return res.status(400).json({ chyba: `EET odesílání je teď vypnuté/pozastavené (${prepinace.duvod}) — ruční odeslání teď není možné.` });
+    }
+
+    if (trzba.stav_evidence === 'chyba') {
+      if (!poznamka || !String(poznamka).trim()) {
+        return res.status(400).json({ chyba: 'Zadejte prosím poznámku, co bylo opraveno (auditní záznam).' });
+      }
+      const ok = await znovuZaraditDoFronty(db, req.params.id, poznamka);
+      if (!ok) return res.status(409).json({ chyba: 'Tržba mezitím změnila stav — obnov stránku a zkus to znovu.' });
+    } else if (trzba.stav_evidence !== 'nova' && trzba.stav_evidence !== 'nejiste') {
+      return res.status(400).json({ chyba: `Tržbu ve stavu „${trzba.stav_evidence}“ nelze ručně odeslat.` });
+    }
+
+    const opts = await ziskatEetOdesilaciOpty();
+    if (!opts) {
+      return res.json({ ok: true, odeslanoIhned: false, info: 'Tržba je zařazená ve frontě, ale na serveru chybí konfigurace pro okamžité odeslání (certifikát/mock) — odešle ji až worker.' });
+    }
+    const vysledek = await odeslatIhned(db, req.params.id, opts);
+    if (!vysledek.zamceno) {
+      return res.status(409).json({ chyba: 'Tržbu se právě nepodařilo zamknout (možná ji zpracovává jiný proces) — zkus to za chvíli znovu.' });
+    }
+    res.json({ ok: true, odeslanoIhned: true, stav: vysledek.stav });
+  } catch (e) { res.status(400).json({ chyba: e.message }); }
+});
+
+// EET Etapa 4 — ruční spuštění dohledu z adminu (bez čekání na cron níž) —
+// volá STEJNOU funkci jako budoucí cron, takže sdílí stejnou anti-flood
+// ochranu (eet_dohled_stav) — dvojí spuštění nablízko sebe nepošle e-mail
+// dvakrát.
+app.post('/api/admin/eet/dohled/zkontrolovat', async (req, res) => {
+  try {
+    const vysledek = await zkontrolovatEetDohled();
+    res.json({ ok: true, ...vysledek });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 
@@ -6300,6 +6451,22 @@ app.get('/api/cron/eet-odeslat', async (req, res) => {
       eicPopl: eetCfg.eicPopl, duveryhodneKotvyPem: produkcniOpts.duveryhodneKotvyPem, maxPokusu
     }, 20, 'cron-eet-odeslat');
     res.json({ ok: true, zpracovano: vysledky.length, vysledky: vysledky.map(v => ({ trzbaId: v.trzbaId, stav: v.stav })) });
+  } catch (e) { res.status(500).json({ chyba: e.message }); }
+});
+
+// EET Etapa 4 — dohled (expirace certifikátu, dlouhodobě nevyřízená/
+// chybující fronta), stejný bezpečný vzor jako ostatní /api/cron/* (sdílený
+// CRON_KLIC, fail-closed). PŘIPRAVENO, ale VÝSLOVNĚ ZATÍM NEZALOŽENÉ v
+// cron-job.org (viz zadání Etapa 4, bod 5) — do té doby jediná cesta ke
+// kontrole je ruční tlačítko v adminu (POST /admin/eet/dohled/zkontrolovat),
+// co volá přesně tuhle stejnou funkci.
+app.get('/api/cron/eet-dohled', async (req, res) => {
+  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+    return res.status(401).json({ chyba: 'Neplatný klíč.' });
+  }
+  try {
+    const vysledek = await zkontrolovatEetDohled();
+    res.json({ ok: true, ...vysledek });
   } catch (e) { res.status(500).json({ chyba: e.message }); }
 });
 

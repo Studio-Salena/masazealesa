@@ -1130,6 +1130,10 @@ tr:hover td{background:var(--cream)}
         <div style="padding:16px" id="eetStavObsah">Načítám…</div>
       </div>
       <div class="table-wrap" style="margin-top:16px">
+        <div class="table-header"><h3>Tržby k ručnímu vyřešení (chyba / nejisté)</h3></div>
+        <div style="padding:16px" id="eetProblemoveObsah">Načítám…</div>
+      </div>
+      <div class="table-wrap" style="margin-top:16px">
         <div class="table-header"><h3>Čeká na dořešení kontaktnosti</h3></div>
         <div style="padding:16px" id="eetNevyreseneObsah">Načítám…</div>
       </div>
@@ -2582,7 +2586,62 @@ async function loadEet() {
   } catch (e) {
     el.innerHTML = '<span style="color:#c0392b">Načtení stavu EET se nepodařilo.</span>';
   }
+  nacistEetProblemove();
   nacistEetNevyresene();
+}
+// EET Etapa 4 — konkrétní tržby ve stavu chyba/nejiste (ne jen agregátní
+// počet z vykreslitEetStav) + tlačítko ručního opakování odeslání.
+async function nacistEetProblemove() {
+  const el = document.getElementById('eetProblemoveObsah');
+  el.innerHTML = 'Načítám…';
+  try {
+    const seznam = await adminFetch(API + '/admin/eet/problemove-trzby').then(r => r.json());
+    if (!seznam.length) { el.innerHTML = '<span style="color:var(--text-light)">Žádné tržby nečekají na ruční vyřešení.</span>'; return; }
+    el.innerHTML = seznam.map(t => {
+      const zdrojeText = (t.zdroje || []).map(z => `${escapeHtml(z.zdroj_typ)} #${z.zdroj_id}`).join(', ');
+      const stavBarva = t.stav_evidence === 'chyba' ? '#c0392b' : 'var(--text-warning,#a66300)';
+      const chybaText = t.chyba_text ? ` · poslední chyba: ${escapeHtml(t.chyba_text)}${t.chyba_kod ? ' (kód ' + escapeHtml(t.chyba_kod) + ')' : ''}` : '';
+      return `
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--tan-light)">
+        <span><strong style="color:${stavBarva}">${escapeHtml(t.stav_evidence)}</strong> · #${t.id} · ${Number(t.celk_trzba).toLocaleString('cs-CZ')} Kč · ${new Date(t.dat_trzby).toLocaleDateString('cs-CZ')}${zdrojeText ? ' · ' + zdrojeText : ''}${chybaText}</span>
+        <button class="btn btn-outline btn-sm" onclick="opakovatOdeslaniEet(${t.id}, '${t.stav_evidence}')">🔁 Zkusit odeslat znovu</button>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    el.innerHTML = '<span style="color:#c0392b">Načtení se nepodařilo.</span>';
+  }
+}
+async function opakovatOdeslaniEet(id, stavEvidence) {
+  let poznamka = '';
+  if (stavEvidence === 'chyba') {
+    poznamka = prompt('Co bylo opraveno? (poznámka pro auditní záznam, povinná):', '') || '';
+    if (!poznamka.trim()) return;
+  } else if (!confirm('Zkusit tuhle tržbu odeslat hned znovu?')) {
+    return;
+  }
+  try {
+    const res = await adminFetch(API + '/admin/eet/trzby/' + id + '/opakovat-odeslani', { method: 'POST', body: JSON.stringify({ poznamka }) });
+    const data = await res.json();
+    if (!res.ok) { alert(data.chyba || 'Opakování se nepodařilo.'); return; }
+    alert(data.info || `Stav: ${data.stav || 'zařazeno do fronty'}`);
+    loadEet();
+  } catch (e) { alert('Nejde se připojit k serveru.'); }
+}
+// EET Etapa 4 — ruční spuštění dohledu (expirace certifikátu, dlouhodobě
+// nevyřízená/chybující fronta) bez čekání na (zatím nezaložený) cron.
+async function zkontrolovatEetDohledVAdminu(btn) {
+  btn.disabled = true;
+  try {
+    const res = await adminFetch(API + '/admin/eet/dohled/zkontrolovat', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) { alert(data.chyba || 'Kontrola se nepodařila.'); return; }
+    const pocet = (data.nalezy || []).length;
+    alert(pocet ? `Nalezeno ${pocet} problémů (odesláno upozornění: ${data.odeslanoUpozorneni.length}, vyřešeno: ${data.vyreseno.length}).` : 'Žádné problémy — vše v pořádku.');
+  } catch (e) {
+    alert('Nejde se připojit k serveru.');
+  } finally {
+    btn.disabled = false;
+  }
 }
 // EET Etapa 1 — platby, u kterých backend nemohl sám rozhodnout kontaktnost
 // (viz urcitKontaktniProEet v server.js); admin je tu ručně dořeší.
@@ -2673,14 +2732,17 @@ function vykreslitEetStav(s) {
     </div>
     <div style="display:flex;gap:18px;margin:18px 0;flex-wrap:wrap">
       <div><div class="stat-value">${s.trzby.ceka}</div><div style="font-size:0.78rem;color:var(--text-light)">Čeká na odeslání</div></div>
+      <div><div class="stat-value" style="${s.trzby.nejiste > 0 ? 'color:var(--text-warning,#a66300)' : ''}">${s.trzby.nejiste}</div><div style="font-size:0.78rem;color:var(--text-light)">Nejisté (timeout/výpadek)</div></div>
       <div><div class="stat-value" style="${s.trzby.chyba > 0 ? 'color:#c0392b' : ''}">${s.trzby.chyba}</div><div style="font-size:0.78rem;color:var(--text-light)">Chyba (nutný zásah)</div></div>
-      <div><div class="stat-value">${s.trzby.odeslano}</div><div style="font-size:0.78rem;color:var(--text-light)">Odesláno</div></div>
+      <div><div class="stat-value">${s.trzby.potvrzeno}</div><div style="font-size:0.78rem;color:var(--text-light)">Potvrzeno finanční správou</div></div>
+      <div><div class="stat-value">${s.trzby.rucneVyreseno}</div><div style="font-size:0.78rem;color:var(--text-light)">Ručně vyřešeno</div></div>
     </div>
     <div style="display:flex;gap:10px;flex-wrap:wrap">
       ${aktivni
         ? `<button class="btn btn-outline btn-sm" onclick="pozastavitEet()">⏸️ Pozastavit odesílání</button>`
         : `<button class="btn btn-green btn-sm" ${muzeAktivovat ? '' : 'disabled title="Chybí EIČ, číslo provozovny/pokladny a/nebo certifikát na serveru"'} onclick="aktivovatEet()">✅ Aktivovat EET</button>`
       }
+      <button class="btn btn-outline btn-sm" onclick="zkontrolovatEetDohledVAdminu(this)">🔔 Zkontrolovat dohled teď</button>
       <button class="btn btn-outline btn-sm" onclick="loadEet()">🔄 Obnovit</button>
     </div>
     <p style="font-size:0.78rem;color:var(--text-light);margin-top:14px">Aktivací se od teď budou evidovat a odesílat SKUTEČNÉ tržby na finanční správu — nejde o testovací režim.</p>`;

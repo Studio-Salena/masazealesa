@@ -876,6 +876,22 @@ create table if not exists eet_odeslani (
 );
 create index if not exists eet_odeslani_trzba_idx on eet_odeslani (evidovana_trzba_id);
 
+-- EET Etapa 4 — dohled nad EET mimo administraci (viz eet/dohled.js):
+-- blížící se expirace certifikátu a dlouhodobě nevyřízená/chybující fronta
+-- odesílání. "klic" rozlišuje JEN pár pevně daných problémů ('certifikat',
+-- 'fronta_chyba', 'fronta_stare'), ne libovolný text — udržuje stav
+-- posledního upozornění, ať se e-mail neposílá znovu při každé kontrole
+-- (viz eet_dohled_opakovat_hodin), jen při změně/opakovaném výskytu po
+-- uplynutí odstupu, a jednou při vyřešení.
+create table if not exists eet_dohled_stav (
+  klic text primary key,
+  zavaznost text not null check (zavaznost in ('kriticke','varovani')),
+  text text not null,
+  aktualizovano_kdy timestamptz not null default now(),
+  odeslano_kdy timestamptz,
+  vyreseno_kdy timestamptz
+);
+
 -- Diagnostické/ověřovací zprávy (overeni=true) — ÚPLNĚ odděleno od reálných
 -- obchodních dat, žádná vazba na evidovana_trzba. "prostredi" chrání proti
 -- záměně Playground/produkce i jen v logu.
@@ -1106,6 +1122,14 @@ insert into nastaveni (klic, hodnota) values ('eet_eic_popl', '') on conflict (k
 -- v případě, že šlo o přechodnou chybu — bez stropu by trvalý výpadek FS
 -- vedl k neomezenému opakování navždy (viz eet/odesilaci-sluzba.js).
 insert into nastaveni (klic, hodnota) values ('eet_max_pokusu', '10') on conflict (klic) do nothing;
+
+-- EET Etapa 4 — prahy pro dohled (eet/dohled.js): kolik dní před koncem
+-- platnosti certifikátu upozornit, od jakého stáří (hodin) je nevyřízená
+-- položka ve frontě problém, a po kolika hodinách se smí stejné (trvající)
+-- upozornění zopakovat e-mailem.
+insert into nastaveni (klic, hodnota) values ('eet_dohled_cert_dni', '30') on conflict (klic) do nothing;
+insert into nastaveni (klic, hodnota) values ('eet_dohled_fronta_hodin', '24') on conflict (klic) do nothing;
+insert into nastaveni (klic, hodnota) values ('eet_dohled_opakovat_hodin', '24') on conflict (klic) do nothing;
 
 -- Výsledek kryptografického ověření podpisu PŘIJATÉ odpovědi (ne naší
 -- odchozí zprávy) proti důvěryhodné certifikační kotvě — viz
