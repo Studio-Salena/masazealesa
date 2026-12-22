@@ -129,6 +129,11 @@ create table if not exists platby (
   idempotency_klic text, -- nepovinný klíč proti duplicitnímu zápisu při opakování
     -- stejného požadavku (ztracené potvrzení/dvojklik) — unikátní index níž
   vytvoreno timestamptz not null default now(),
+  -- EET Etapa 3 — vazba vratky na KONKRÉTNÍ původní platbu, kterou opravuje
+  -- (viz migrace_eet_vratky.sql). NULL = stará souhrnná vratka bez vazby,
+  -- nebo "vratka jako poukaz" bez výslovně zvoleného zdroje. Self-referencing
+  -- FK, RESTRICT: nejde smazat původní platbu, dokud na ni ukazuje vratka.
+  opravuje_platbu_id integer references platby(id) on delete restrict,
   check ((typ = 'platba' and castka > 0) or (typ = 'vratka' and castka < 0))
 );
 
@@ -200,7 +205,11 @@ create table if not exists poukazy (
   -- stav úhrady neznámý — NIKDY se nedosazuje automaticky, jen výslovnou
   -- jednotlivou akcí admina (PATCH .../potvrdit-platbu nebo
   -- .../doplnit-historickou-platbu).
-  stav_uhrady text check (stav_uhrady in ('zaplaceno','nezaplaceno','zruseno_chybna_platba')),
+  -- EET Etapa 3 — 'vraceno' = poukaz byl zrušen SKUTEČNOU vratkou (peníze už
+  -- byly vyplacené zpět klientce, viz poukazy_zruseni) — stejně natrvalo
+  -- uzavřený stav jako 'zruseno_chybna_platba', žádná reaktivace ani další
+  -- potvrzení platby (viz server.js).
+  stav_uhrady text check (stav_uhrady in ('zaplaceno','nezaplaceno','zruseno_chybna_platba','vraceno')),
   zaplaceno_kdy timestamptz, -- skutečné datum přijetí peněz (NE datum vyřízení žádosti/vytvoreno)
   zaplaceno_zpetne boolean not null default false,
     -- true = zaplaceno_kdy byl doplněn dodatečně pro starý historický poukaz
@@ -218,6 +227,29 @@ create table if not exists poukazy (
   puvodni_stav_uhrady text,
   oprava_chybne_platby_kdy timestamptz,
   oprava_chybne_platby_duvod text
+);
+
+-- EET Etapa 3 — zrušení poukazu, rozlišující ZNEPLATNĚNÍ (žádné peníze se
+-- nevrací) od SKUTEČNÉ VRATKY (vrací se nevyčerpaný zůstatek, s vlastní EET
+-- evidencí storna) — viz PATCH /api/admin/poukazy/:id/stav a audit storen a
+-- vratek. Poukaz LZE zrušit víckrát za život (zrušený → ručně vrácen do
+-- aktivni/castecne_vyuzity → zrušený znovu) — poukaz_id proto záměrně NENÍ
+-- unique, každé zrušení má vlastní auditní řádek. Ochrana proti duplicitě/
+-- souběhu JEDNÉ konkrétní žádosti je přes FOR UPDATE zámek na poukazy a
+-- kontrolu "poukaz.stav === 'zruseny'" PO jeho získání (server.js).
+create table if not exists poukazy_zruseni (
+  id serial primary key,
+  poukaz_id integer not null references poukazy(id) on delete restrict,
+  zpusob text not null check (zpusob in ('zneplatneni','vratka')),
+  castka numeric not null default 0, -- 0 u zneplatneni, vrácená částka (> 0) u vratky
+  zpusob_platby text, -- jen u vratky: hotove | kartou | qr | prevodem
+  cislo_paragonu text, -- jen u vratky — jednotná řada, viz pridelitCisloParagonu v server.js
+  duvod text not null,
+  vytvoreno timestamptz not null default now(),
+  check (
+    (zpusob = 'zneplatneni' and castka = 0 and zpusob_platby is null) or
+    (zpusob = 'vratka' and castka > 0 and zpusob_platby in ('hotove','kartou','qr','prevodem'))
+  )
 );
 
 -- Fáze 6D: skutečná klientská entita s vlastním id — nahrazuje telefon jako
@@ -762,6 +794,11 @@ create table if not exists evidovana_trzba (
   zpracovava_worker_id text,
   aktualni_pokus_id uuid,
   poznamka_rucniho_vyreseni text,
+  -- EET Etapa 3 — vazba storna na PŮVODNÍ evidovanou tržbu, kterou opravuje
+  -- ("zachování evidenční jednotky", viz audit storen a vratek a migrace_
+  -- eet_vratky.sql). Vyplňuje se jen když byla původní platba/poukaz
+  -- skutečně zaevidovaná — jinak zůstává NULL.
+  opravuje_trzbu_id integer references evidovana_trzba(id),
   vytvoreno timestamptz not null default now(),
   -- Odráží oficiální deduplikační klíč finanční správy (EET 2.0 rozhraní
   -- v1.2, §3.3.3.10): (eic_popl, id_jednotky, id_pokl, porad_cis, dat_trzby).
@@ -777,7 +814,11 @@ create index if not exists evidovana_trzba_fronta_idx on evidovana_trzba (stav_e
 create table if not exists evidovana_trzba_zdroje (
   id serial primary key,
   evidovana_trzba_id integer not null references evidovana_trzba(id),
-  zdroj_typ text not null check (zdroj_typ in ('platba','poukaz','poukaz_historie','prodej','prodej_produktu')), -- 'poukaz' = Krok 3b, prodej poukazu samotného
+  -- 'poukaz' = Krok 3b, prodej poukazu samotného; 'poukaz_zruseni' = Etapa 3,
+  -- storno při zrušení poukazu s vrácením zůstatku (zdroj_id odkazuje na
+  -- poukazy_zruseni.id, NE na poukazy.id — ať nekoliduje s UNIQUE níž proti
+  -- zaevidováním PRODEJE téhož poukazu).
+  zdroj_typ text not null check (zdroj_typ in ('platba','poukaz','poukaz_historie','prodej','prodej_produktu','poukaz_zruseni')),
   zdroj_id integer not null,
   castka numeric not null,
   vytvoreno timestamptz not null default now(),
@@ -793,7 +834,7 @@ create table if not exists evidovana_trzba_zdroje (
 -- čeká tady na dořešení, nikdy obojí).
 create table if not exists eet_nevyresena_kontaktnost (
   id serial primary key,
-  zdroj_typ text not null check (zdroj_typ in ('platba','poukaz','poukaz_historie','prodej','prodej_produktu')),
+  zdroj_typ text not null check (zdroj_typ in ('platba','poukaz','poukaz_historie','prodej','prodej_produktu','poukaz_zruseni')),
   zdroj_id integer not null,
   castka numeric not null,
   smer text not null check (smer in ('prijem','storno')),

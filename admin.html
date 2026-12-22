@@ -3041,6 +3041,14 @@ function vykreslitDetailRezervace(r) {
         </select>
         <button class="btn btn-outline btn-sm" onclick="vratitPlatbu(${r.id},this)">↺ Vrátit</button>
       </div>
+      <!-- EET Etapa 3 — volitelná vazba vratky na konkrétní původní platbu
+           (viz audit storen a vratek); options se doplní v nacistHistoriiPlateb
+           až se načte historie, souhrnná volba (bez vazby) je výchozí. -->
+      <div style="margin-top:4px">
+        <select id="vratkaPuvodniPlatba" style="border:1px solid var(--tan-light);border-radius:6px;padding:4px 6px;font-size:0.8rem">
+          <option value="">— souhrnně, bez vazby na konkrétní platbu —</option>
+        </select>
+      </div>
     </div>` : ''}
     <div class="form-group"><label>Historie plateb</label><div id="detailPlatebniHistorie"></div></div>
     <div class="form-group"><label>Odesláno</label><div>${new Date(r.vytvoreno).toLocaleString('cs-CZ')}</div></div>
@@ -3060,6 +3068,20 @@ async function nacistHistoriiPlateb(id) {
   try {
     const historie = await adminFetch(API + '/admin/rezervace/' + id + '/platby').then(r => r.json());
     posledniHistoriePlateb = historie;
+    // EET Etapa 3 — nabídka konkrétních původních plateb k vratce, každá se
+    // zbývající (ještě nevrácenou) částkou — spočtené tady z historie, ať se
+    // zbytečně znovu nedotazuje server (viz platby.opravuje_platbu_id).
+    const vpSelect = document.getElementById('vratkaPuvodniPlatba');
+    if (vpSelect) {
+      const puvodni = historie.filter(p => p.typ === 'platba');
+      const zbyva = pp => Number(pp.castka) - historie
+        .filter(v => v.typ === 'vratka' && v.opravuje_platbu_id === pp.id)
+        .reduce((s, v) => s - Number(v.castka), 0);
+      vpSelect.innerHTML = '<option value="">— souhrnně, bez vazby na konkrétní platbu —</option>' +
+        puvodni.filter(pp => zbyva(pp) > 0).map(pp =>
+          `<option value="${pp.id}">${new Date(pp.vytvoreno).toLocaleDateString('cs-CZ')} – ${(platbaZpusobLabel[pp.zpusob_platby] || pp.zpusob_platby)} – zbývá ${zbyva(pp).toLocaleString('cs-CZ')} Kč</option>`
+        ).join('');
+    }
     const el = document.getElementById('detailPlatebniHistorie');
     if (!el) return; // modal mezitím zavřený/přerenderovaný
     if (!historie.length) { el.innerHTML = '<span style="color:var(--text-light);font-size:0.85rem">Zatím žádná platba.</span>'; return; }
@@ -3226,6 +3248,8 @@ const vratkaIdempotence = {};
 async function vratitPlatbu(id, btn) {
   const castka = Number(document.getElementById('vratkaCastka').value);
   const zpusob_platby = document.getElementById('vratkaZpusob').value;
+  const puvodniPlatbaRaw = document.getElementById('vratkaPuvodniPlatba')?.value || '';
+  const puvodni_platba_id = puvodniPlatbaRaw ? Number(puvodniPlatbaRaw) : null;
   if (!castka || castka <= 0) { alert('Zadejte prosím kladnou částku.'); return; }
   const potvrzeniText = zpusob_platby === 'poukaz'
     ? 'Vystavit klientce poukaz na ' + castka.toLocaleString('cs-CZ') + ' Kč místo výplaty? Žádné peníze se nevyplatí.'
@@ -3236,16 +3260,16 @@ async function vratitPlatbu(id, btn) {
   try {
     const predchozi = vratkaIdempotence[id];
     let klic;
-    if (predchozi && predchozi.castka === castka && predchozi.zpusob_platby === zpusob_platby) {
+    if (predchozi && predchozi.castka === castka && predchozi.zpusob_platby === zpusob_platby && predchozi.puvodni_platba_id === puvodni_platba_id) {
       klic = predchozi.klic; // stejné zadání jako minule = opakování stejného pokusu
     } else {
-      klic = crypto.randomUUID(); // jiná částka/metoda = nová, samostatná vratka
-      vratkaIdempotence[id] = { klic, castka, zpusob_platby };
+      klic = crypto.randomUUID(); // jiná částka/metoda/vazba = nová, samostatná vratka
+      vratkaIdempotence[id] = { klic, castka, zpusob_platby, puvodni_platba_id };
     }
     // "Jako poukaz" nevyplácí skutečné peníze — kontaktni_platba tam nedává
     // smysl, proto se u téhle volby vůbec neposílá (viz aktualizovatVratkaKontaktni).
     const kontaktni_platba = zpusob_platby === 'poukaz' ? undefined : document.getElementById('vratkaKontaktni').value === 'ano';
-    const res = await adminFetch(API + '/admin/rezervace/' + id + '/platba', { method: 'PATCH', body: JSON.stringify({ castka, zpusob_platby, kontaktni_platba, typ: 'vratka', idempotency_klic: klic }) });
+    const res = await adminFetch(API + '/admin/rezervace/' + id + '/platba', { method: 'PATCH', body: JSON.stringify({ castka, zpusob_platby, kontaktni_platba, typ: 'vratka', idempotency_klic: klic, puvodni_platba_id }) });
     const data = await res.json();
     if (!res.ok) { alert(data.chyba || 'Vrácení platby se nepodařilo.'); return; }
     delete vratkaIdempotence[id]; // úspěch — příští vratka k téhle rezervaci bude nová, s novým klíčem
@@ -3895,9 +3919,31 @@ async function smazatPoukaz(id) {
   }
   loadPoukazy();
 }
+// EET Etapa 3 — zrušení teď rozlišuje ZNEPLATNĚNÍ (žádné peníze se nevrací)
+// od SKUTEČNÉ VRATKY (vrací se nevyčerpaný zůstatek) — viz audit storen a
+// vratek, PATCH /admin/poukazy/:id/stav. Vratka je vynucená, kdykoli má
+// poukaz nevyčerpaný zůstatek a platba byla (jistě nebo nejistě) přijatá.
 async function zrusitPoukaz(id) {
-  if (!confirm('Zrušit tento poukaz? Zůstane dohledatelný v historii, ale nepůjde dál uplatnit.')) return;
-  const res = await adminFetch(API + '/admin/poukazy/' + id + '/stav', { method: 'PATCH', body: JSON.stringify({ stav: 'zruseny' }) });
+  const p = posledniPoukazy.find(x => x.id === id);
+  if (!p) return;
+  const zustatekNum = Number(p.zustatek) || 0;
+  const vyzadujeVratku = zustatekNum > 0 && p.stav_uhrady !== 'nezaplaceno';
+  let telo;
+  if (!vyzadujeVratku) {
+    if (!confirm('Zrušit tento poukaz (' + (p.kod || '') + ')? Zůstane dohledatelný v historii, ale nepůjde dál uplatnit.')) return;
+    const duvod = prompt('Zadejte důvod zrušení (pro auditní záznam):', '');
+    if (!duvod || !duvod.trim()) return;
+    telo = { stav: 'zruseny', zpusob: 'zneplatneni', duvod: duvod.trim() };
+  } else {
+    const castkaText = zustatekNum.toLocaleString('cs-CZ');
+    if (!confirm('Tento poukaz (' + (p.kod || '') + ') má nevyčerpaný zůstatek ' + castkaText + ' Kč. Zrušením se zůstatek VRÁTÍ klientce a poukaz přestane platit. Pokračovat?')) return;
+    const zpusobPlatby = (prompt('Jak se vracejí peníze? (hotove / kartou / qr / prevodem):', 'hotove') || '').trim();
+    if (!['hotove', 'kartou', 'qr', 'prevodem'].includes(zpusobPlatby)) { alert('Neplatný způsob platby.'); return; }
+    const duvod = prompt('Zadejte důvod zrušení (pro auditní záznam):', '');
+    if (!duvod || !duvod.trim()) return;
+    telo = { stav: 'zruseny', zpusob: 'vratka', zpusob_platby: zpusobPlatby, duvod: duvod.trim() };
+  }
+  const res = await adminFetch(API + '/admin/poukazy/' + id + '/stav', { method: 'PATCH', body: JSON.stringify(telo) });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     alert(data.chyba || 'Zrušení se nepodařilo.');

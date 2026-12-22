@@ -2688,7 +2688,7 @@ async function eetVratkaJakoPoukazZatimNeevidovat() {
 // masáž" a z tlačítka "Zaznamenat platbu" (viz zkontrolovatIdempotentniPlatbu
 // výš); staré/jiné volání bez klíče se chová přesně jako dřív.
 app.patch('/api/admin/rezervace/:id/platba', async (req, res) => {
-  const { castka, zpusob_platby, typ, idempotency_klic, kontaktni_platba } = req.body || {};
+  const { castka, zpusob_platby, typ, idempotency_klic, kontaktni_platba, puvodni_platba_id } = req.body || {};
   const druh = typ === 'vratka' ? 'vratka' : 'platba';
   const castkaNum = Number(castka);
   if (!Number.isFinite(castkaNum) || castkaNum <= 0) {
@@ -2736,6 +2736,34 @@ app.patch('/api/admin/rezervace/:id/platba', async (req, res) => {
       return res.status(400).json({ chyba: `Nelze vrátit víc, než je uhrazeno (uhrazeno ${aktualniUhrazeno} Kč).` });
     }
 
+    // EET Etapa 3 — volitelná vazba vratky na KONKRÉTNÍ původní platbu (viz
+    // audit storen a vratek a migrace_eet_vratky.sql). Bez ní zůstává jen
+    // souhrnná kontrola výš (zbývá víc, než je uhrazeno celkem) — s ní se
+    // navíc ověří, že se nevrací víc, než na TUHLE KONKRÉTNÍ platbu ještě
+    // zbývá (dvě menší vratky k různým platbám se tak nemůžou navzájem
+    // "půjčit" zbytek), a storno ví, KTEROU evidovanou tržbu má opravovat.
+    let puvodniPlatba = null;
+    if (druh === 'vratka' && puvodni_platba_id != null) {
+      const { rows: [pp] } = await client.query(
+        `SELECT * FROM platby WHERE id = $1 AND rezervace_id = $2 AND typ = 'platba' FOR UPDATE`,
+        [puvodni_platba_id, req.params.id]
+      );
+      if (!pp) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ chyba: 'Vybraná původní platba nebyla nalezena.' });
+      }
+      const { rows: [souhrn] } = await client.query(
+        `SELECT COALESCE(SUM(-castka), 0)::numeric AS vraceno FROM platby WHERE opravuje_platbu_id = $1`,
+        [pp.id]
+      );
+      const zbyvaZTetoPlatby = Number(pp.castka) - Number(souhrn.vraceno);
+      if (castkaNum > zbyvaZTetoPlatby) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ chyba: `Nelze vrátit víc, než zbývá z vybrané platby (zbývá ${zbyvaZTetoPlatby} Kč).` });
+      }
+      puvodniPlatba = pp;
+    }
+
     // Vratka "jako poukaz" nevyplácí žádnou hotovost — místo toho vznikne nový
     // dárkový poukaz na vrácenou částku, který si klientka může kdykoliv
     // uplatnit. ucel='vratka' (ne 'prodej'/'dar'): nejde o novou tržbu ani dar,
@@ -2762,8 +2790,8 @@ app.patch('/api/admin/rezervace/:id/platba', async (req, res) => {
       // ať zkontrolovatIdempotentniPlatbu umí při opakování stejného
       // požadavku dohledat KTERÝ poukaz tahle vratka vytvořila.
       ({ rows: [platbaRadek] } = await client.query(
-        `INSERT INTO platby (rezervace_id, castka, typ, zpusob_platby, idempotency_klic, poukaz_id, kontaktni_platba, cislo_paragonu) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, vytvoreno`,
-        [req.params.id, druh === 'vratka' ? -castkaNum : castkaNum, druh, zpusob_platby, klic, novyPoukaz ? novyPoukaz.id : null, kontaktniPlatbaKUlozeni, cisloParagonu]
+        `INSERT INTO platby (rezervace_id, castka, typ, zpusob_platby, idempotency_klic, poukaz_id, kontaktni_platba, cislo_paragonu, opravuje_platbu_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, vytvoreno`,
+        [req.params.id, druh === 'vratka' ? -castkaNum : castkaNum, druh, zpusob_platby, klic, novyPoukaz ? novyPoukaz.id : null, kontaktniPlatbaKUlozeni, cisloParagonu, puvodniPlatba ? puvodniPlatba.id : null]
       ));
     } catch (e) {
       // Souběh dvou požadavků se STEJNÝM klíčem: mezi kontrolou výš a tímhle
@@ -2806,6 +2834,21 @@ app.patch('/api/admin/rezervace/:id/platba', async (req, res) => {
         // (storno) zůstávají mimo tuhle etapu (viz zadání), beze změny.
         ...(druh !== 'vratka' ? { kontaktni: urcitKontaktniProEet(zpusob_platby, kontaktniPlatbaKUlozeni) } : {})
       });
+      // EET Etapa 3 — "zachování evidenční jednotky": pokud má storno vazbu
+      // na konkrétní původní platbu (puvodniPlatba výš) a ta byla skutečně
+      // zaevidovaná, propíše se na nový storno-záznam, KTEROU tržbu opravuje.
+      if (druh === 'vratka' && puvodniPlatba && eetVysledekZaevidovani && eetVysledekZaevidovani.trzba_id) {
+        const { rows: [puvodniZdroj] } = await client.query(
+          `SELECT evidovana_trzba_id FROM evidovana_trzba_zdroje WHERE zdroj_typ = 'platba' AND zdroj_id = $1`,
+          [puvodniPlatba.id]
+        );
+        if (puvodniZdroj) {
+          await client.query(
+            `UPDATE evidovana_trzba SET opravuje_trzbu_id = $1 WHERE id = $2 AND opravuje_trzbu_id IS NULL`,
+            [puvodniZdroj.evidovana_trzba_id, eetVysledekZaevidovani.trzba_id]
+          );
+        }
+      }
     } else if (druh === 'vratka') {
       await eetVratkaJakoPoukazZatimNeevidovat();
     }
@@ -3736,30 +3779,160 @@ app.post('/api/admin/poukazy', async (req, res) => {
 // stav: přechod na pouzity/zruseny nastaví now(), přechod zpět na
 // aktivni/castecne_vyuzity ho vynuluje (viz schema.sql komentář u sloupce).
 app.patch('/api/admin/poukazy/:id/stav', async (req, res) => {
-  const { stav } = req.body || {};
+  const { stav, zpusob, zpusob_platby, duvod } = req.body || {};
   if (!['aktivni', 'castecne_vyuzity', 'pouzity', 'zruseny'].includes(stav)) return res.status(400).json({ chyba: 'Neplatný stav.' });
+
+  // EET Etapa 3 — zrušení poukazu teď rozlišuje DVA důvody (viz audit storen
+  // a vratek, migrace_eet_vratky.sql): 'zneplatneni' (žádné peníze se
+  // nevrací) a 'vratka' (vrací se zbylý zůstatek, s vlastní EET evidencí
+  // storna). Vlastní transakční větev — ostatní přechody stavu (aktivni/
+  // castecne_vyuzity/pouzity) zůstávají beze změny v jednoduché větvi níž.
+  //
+  // "duvod" je POVINNÝ jen u skutečné vratky (nový, dřív neexistující
+  // parametr — nemůže rozbít žádné starší volání). U prostého zneplatnění
+  // zůstává nepovinný, ať beze změny fungují všechna starší volání
+  // {stav:'zruseny'} (test fixtures, interní úklid), co ho nikdy neposílala —
+  // i tak se ale do poukazy_zruseni zapíše auditní záznam (viz níž).
+  if (stav === 'zruseny') {
+    const zpusobZruseni = zpusob === 'vratka' ? 'vratka' : 'zneplatneni';
+    if (zpusobZruseni === 'vratka') {
+      if (!duvod || !String(duvod).trim()) return res.status(400).json({ chyba: 'Zadejte prosím důvod zrušení.' });
+      if (!['hotove', 'kartou', 'qr', 'prevodem'].includes(zpusob_platby)) {
+        return res.status(400).json({ chyba: 'Vyberte prosím způsob vrácení peněz.' });
+      }
+    }
+    const duvodKUlozeni = duvod && String(duvod).trim() ? String(duvod).trim() : '(důvod neuveden)';
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [poukaz] } = await client.query('SELECT * FROM poukazy WHERE id = $1 FOR UPDATE', [req.params.id]);
+      if (!poukaz) { await client.query('ROLLBACK'); return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' }); }
+      if (poukaz.stav === 'zruseny') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Poukaz je už zrušený.' }); }
+      // Poukaz zneplatněný kvůli chybně potvrzené platbě (viz POST
+      // .../opravit-chybnou-platbu) je natrvalo uzavřený — žádná další změna
+      // stavu, ani zpětná aktivace, už není možná.
+      if (poukaz.stav_uhrady === 'zruseno_chybna_platba') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — stav už nelze měnit.' });
+      }
+      const zustatekNum = Number(poukaz.zustatek);
+      // EET Etapa 3 — vratka smí vrátit NEJVÝŠ to, co bylo skutečně uhrazeno
+      // (hodnota − sleva_kc, stejná definice "skutečně zaplaceno" jako všude
+      // jinde v kódu, viz EET evidence prodeje poukazu výš) — ne nominální
+      // zůstatek. Zlevněný/darovaný poukaz má zůstatek rovný plné hodnotě,
+      // i když reálně přišlo méně (nebo nic) peněz; bez tohohle stropu by
+      // vratka mohla klientce vyplatit víc hotovosti, než kdy skutečně dala.
+      const skutecneZaplacenoNum = Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0);
+      const castkaKVraceni = Math.min(zustatekNum, skutecneZaplacenoNum);
+      if (zpusobZruseni === 'vratka') {
+        if (zustatekNum <= 0) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ chyba: 'Poukaz nemá žádný nevyčerpaný zůstatek k vrácení — použijte zneplatnění.' });
+        }
+        if (castkaKVraceni <= 0) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ chyba: 'Za tento poukaz nebyla přijatá žádná skutečná hotovost k vrácení (zůstatek je jen nominální) — použijte zneplatnění.' });
+        }
+      } else if (zustatekNum > 0 && poukaz.stav_uhrady !== 'nezaplaceno') {
+        // Etapa 2 (audit financnich toku) — zneplatnění poukazu s nevyčerpaným
+        // zůstatkem, u kterého peníze buď skutečně přišly (stav_uhrady='zaplaceno'),
+        // nebo nevíme jistě, že nepřišly (stav_uhrady IS NULL — historický poukaz),
+        // se blokuje, dokud se nezvolí vratka. Jediný bezpečně volný případ
+        // zneplatnění je stav_uhrady='nezaplaceno' — tam je jisté, že žádná
+        // hotovost nepřišla, takže vrácení peněz nic nevyžaduje.
+        await client.query('ROLLBACK');
+        return res.status(400).json({ chyba: `Tento poukaz má nevyčerpaný zůstatek ${zustatekNum} Kč a stav úhrady „${poukaz.stav_uhrady || 'neznámý'}“ — zvolte vratku, nebo nejdřív peníze jinak vypořádejte.` });
+      }
+
+      // Jednotná řada čísel paragonů (viz pridelitCisloParagonu výš) — jen u
+      // skutečné vratky, protože jen tam jde o reálný pohyb peněz s vlastním
+      // dokladem; zneplatnění (0 Kč) žádné číslo nedostává.
+      const cisloParagonu = zpusobZruseni === 'vratka' ? await pridelitCisloParagonu(client, new Date()) : null;
+
+      // Ochrana proti duplicitě/souběhu: FOR UPDATE zámek na poukazy výš
+      // serializuje dva souběžné požadavky na zrušení TÉHOŽ poukazu — druhý
+      // se odblokuje až po COMMITu prvního, znovu načte už AKTUALIZOVANÝ
+      // řádek a narazí na kontrolu "poukaz.stav === 'zruseny'" o pár řádků
+      // výš dřív, než by se vůbec dostal sem (stejný princip jako jinde v
+      // kódu). poukaz_id na poukazy_zruseni záměrně NENÍ unique — poukaz jde
+      // zrušit víckrát za život (zrušený → vrácen do aktivni → zrušený znovu).
+      const { rows: [zruseniRadek] } = await client.query(
+        `INSERT INTO poukazy_zruseni (poukaz_id, zpusob, castka, zpusob_platby, cislo_paragonu, duvod) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [req.params.id, zpusobZruseni, zpusobZruseni === 'vratka' ? castkaKVraceni : 0, zpusobZruseni === 'vratka' ? zpusob_platby : null, cisloParagonu, duvodKUlozeni]
+      );
+
+      // Skutečná vratka — vlastní EET storno, propojené (je-li to možné) s
+      // původní evidovanou tržbou prodeje téhož poukazu (zachování evidenční
+      // jednotky, viz audit storen a vratek). Stejný princip jako u vratky
+      // platby za rezervaci výš: kontaktnost se u storna neřeší (Etapa 1 se
+      // týká jen skutečného příjmu), puvod taky ne (jde o opravu už přijaté
+      // platby, ne o nové posouzení jejího původu).
+      let eetVysledekZaevidovani = null;
+      if (zpusobZruseni === 'vratka') {
+        const eetCfg = await ziskatEetKonfiguraci(client);
+        eetVysledekZaevidovani = await zaevidovatEetZdroj(client, eetCfg, {
+          pokladniUdalostId: ziskatPokladniUdalostId(null),
+          smer: 'storno',
+          zdrojTyp: 'poukaz_zruseni',
+          zdrojId: zruseniRadek.id,
+          castka: -castkaKVraceni,
+          datTrzby: zruseniRadek.vytvoreno
+        });
+        if (eetVysledekZaevidovani && eetVysledekZaevidovani.trzba_id) {
+          const { rows: [puvodniZdroj] } = await client.query(
+            `SELECT evidovana_trzba_id FROM evidovana_trzba_zdroje WHERE zdroj_typ = 'poukaz' AND zdroj_id = $1`,
+            [req.params.id]
+          );
+          if (puvodniZdroj) {
+            await client.query(
+              `UPDATE evidovana_trzba SET opravuje_trzbu_id = $1 WHERE id = $2 AND opravuje_trzbu_id IS NULL`,
+              [puvodniZdroj.evidovana_trzba_id, eetVysledekZaevidovani.trzba_id]
+            );
+          }
+        }
+      }
+
+      // "vraceno" (jen u skutečné vratky) natrvalo zamyká poukaz stejně jako
+      // 'zruseno_chybna_platba' — peníze už byly vyplacené, takže ani
+      // reaktivace, ani další potvrzení platby, ani odeslání e-mailem dál
+      // nedávají smysl (viz guardy u PATCH .../stav, potvrdit-platbu a
+      // poslat-email).
+      await client.query(
+        `UPDATE poukazy SET stav = 'zruseny', zustatek = $1, stav_uhrady = CASE WHEN $3 THEN 'vraceno' ELSE stav_uhrady END, uzavreno_kdy = now() WHERE id = $2`,
+        [zpusobZruseni === 'vratka' ? 0 : poukaz.zustatek, req.params.id, zpusobZruseni === 'vratka']
+      );
+
+      await client.query('COMMIT');
+      naplanovatOkamziteOdeslaniPoPlatbe(eetVysledekZaevidovani);
+      res.json({ ok: true, poukaz_zruseni: zruseniRadek });
+    } catch (e) {
+      try { await client.query('ROLLBACK'); } catch {}
+      res.status(500).json({ chyba: e.message });
+    } finally {
+      client.release();
+    }
+    return;
+  }
+
+  // Fáze 7G.3 — uzavreno_kdy se udržuje tady atomicky ve stejném UPDATE jako
+  // stav: přechod na pouzity nastaví now(), přechod zpět na aktivni/
+  // castecne_vyuzity ho vynuluje (viz schema.sql komentář u sloupce).
   try {
-    const { rows: [existujici] } = await db.query('SELECT stav_uhrady, zustatek FROM poukazy WHERE id = $1', [req.params.id]);
+    const { rows: [existujici] } = await db.query('SELECT stav_uhrady FROM poukazy WHERE id = $1', [req.params.id]);
     if (!existujici) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
-    // Poukaz zneplatněný kvůli chybně potvrzené platbě (viz POST
-    // .../opravit-chybnou-platbu) je natrvalo uzavřený — žádná další změna
-    // stavu, ani zpětná aktivace, už není možná.
     if (existujici.stav_uhrady === 'zruseno_chybna_platba') {
       return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — stav už nelze měnit.' });
     }
-    // Etapa 2 (audit financnich toku) — zrušení poukazu s nevyčerpaným
-    // zůstatkem, u kterého peníze buď skutečně přišly (stav_uhrady='zaplaceno'),
-    // nebo nevíme jistě, že nepřišly (stav_uhrady IS NULL — historický poukaz),
-    // se blokuje, dokud nebude vyřešené vrácení peněz. Jediný bezpečně volný
-    // případ je stav_uhrady='nezaplaceno' — tam je jisté, že žádná hotovost
-    // nepřišla, takže zrušení nic nevyžaduje.
-    if (stav === 'zruseny') {
-      if (Number(existujici.zustatek) > 0 && existujici.stav_uhrady !== 'nezaplaceno') {
-        return res.status(400).json({ chyba: `Tento poukaz má nevyčerpaný zůstatek ${existujici.zustatek} Kč a stav úhrady „${existujici.stav_uhrady || 'neznámý'}“. Zrušení je blokované, dokud nebude vyřešené vrácení peněz.` });
-      }
+    // EET Etapa 3 — poukaz po SKUTEČNÉ vratce (peníze už vyplacené, viz
+    // poukazy_zruseni) nesmí jít reaktivovat touhle obecnou větví (ta jinak
+    // dovoluje libovolný návrat do aktivni/castecne_vyuzity/pouzity) — bez
+    // týhle kontroly by šel vrátit do 'aktivni' a znovu uplatnit, přestože
+    // byl už jednou proplacen zpátky.
+    if (existujici.stav_uhrady === 'vraceno') {
+      return res.status(400).json({ chyba: 'Poukaz byl zrušen s vratkou peněz — stav už nelze měnit.' });
     }
     const { rowCount } = await db.query(
-      `UPDATE poukazy SET stav = $1, uzavreno_kdy = CASE WHEN $1 IN ('pouzity','zruseny') THEN now() ELSE NULL END WHERE id = $2`,
+      `UPDATE poukazy SET stav = $1, uzavreno_kdy = CASE WHEN $1 = 'pouzity' THEN now() ELSE NULL END WHERE id = $2`,
       [stav, req.params.id]
     );
     if (!rowCount) return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' });
@@ -3843,6 +4016,10 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
     if (poukaz.ucel !== 'prodej') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Platbu lze potvrdit jen u prodaného poukazu.' }); }
     if (poukaz.stav_uhrady === 'zaplaceno') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Tento poukaz je už zaznamenaný jako zaplacený.' }); }
     if (poukaz.stav_uhrady === 'zruseno_chybna_platba') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — platbu už nelze znovu potvrdit.' }); }
+    // EET Etapa 3 — poukaz po skutečné vratce (peníze už vyplacené) nesmí
+    // jít "znovu potvrdit jako zaplacený" — jinak by šel znovu uplatnit po
+    // reaktivaci (viz guard u PATCH .../stav).
+    if (poukaz.stav_uhrady === 'vraceno') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Poukaz byl zrušen s vratkou peněz — platbu už nelze znovu potvrdit.' }); }
     const cisloParagonu = await pridelitCisloParagonu(client, new Date());
     const { rows: [aktualizovany] } = await client.query(
       `UPDATE poukazy SET stav_uhrady = 'zaplaceno', zpusob_platby = $1, zaplaceno_kdy = now(), zaplaceno_zpetne = false, kontaktni_platba = $3, cislo_paragonu = $4 WHERE id = $2 RETURNING *`,
@@ -3963,6 +4140,9 @@ app.post('/api/admin/poukazy/:id/poslat-email', async (req, res) => {
     }
     if (poukaz.stav_uhrady === 'zruseno_chybna_platba') {
       return res.status(400).json({ chyba: 'Poukaz byl zneplatněn kvůli chybně potvrzené platbě — nelze ho odeslat e-mailem.' });
+    }
+    if (poukaz.stav_uhrady === 'vraceno') {
+      return res.status(400).json({ chyba: 'Poukaz byl zrušen s vratkou peněz — nelze ho odeslat e-mailem.' });
     }
 
     const pdfPoukazu = Buffer.from(pdfBase64.replace(/^data:application\/pdf;base64,/, ''), 'base64');
@@ -5576,7 +5756,7 @@ app.get('/api/admin/ucetnictvi', async (req, res) => {
       return Object.entries(mapa).sort((a, b) => b[0].localeCompare(a[0])).map(([den, c]) => ({ den, castka: c }));
     };
 
-    const [rez, prod, pouk, plat, prodProd] = await Promise.all([
+    const [rez, prod, pouk, plat, prodProd, pouzZrus] = await Promise.all([
       db.query("SELECT cena, datum FROM rezervace WHERE stav IN ('potvrzena', 'dokoncena')"),
       db.query('SELECT cena, zpusob_platby, poukaz_castka, vytvoreno FROM prodeje'),
       // hodnota - sleva_kc = kolik se za poukaz skutečně zaplatilo (akce „Stromeček“).
@@ -5587,7 +5767,12 @@ app.get('/api/admin/ucetnictvi', async (req, res) => {
                        stav_uhrady, zaplaceno_kdy, zaplaceno_zpetne, zpusob_platby
                 FROM poukazy WHERE ucel = 'prodej'`),
       db.query('SELECT id, rezervace_id, castka, typ, zpusob_platby, vytvoreno FROM platby'),
-      db.query('SELECT id, nazev, mnozstvi, cena_celkem, zpusob_platby, vytvoreno FROM prodeje_produktu')
+      db.query('SELECT id, nazev, mnozstvi, cena_celkem, zpusob_platby, vytvoreno FROM prodeje_produktu'),
+      // EET Etapa 3 — skutečné vratky zrušených poukazů (viz poukazy_zruseni)
+      // jsou taky reálná hotovost opouštějící pokladnu a patří do kategorie D
+      // stejně jako vratky plateb za rezervaci — bez tohohle řádku by o nich
+      // účetnictví vůbec nevědělo.
+      db.query(`SELECT id, poukaz_id, castka, zpusob_platby, cislo_paragonu, vytvoreno FROM poukazy_zruseni WHERE zpusob = 'vratka'`)
     ]);
 
     const prodejnaPolozky = prod.rows.map(p => ({
@@ -5649,8 +5834,16 @@ app.get('/api/admin/ucetnictvi', async (req, res) => {
     // D) Vratky — bez vratek "jako poukaz" (zpusob_platby='poukaz'): tam
     // nejde žádná hotovost z pokladny, místo toho vznikl nový poukaz (viz
     // PATCH /api/admin/rezervace/:id/platba) se svým vlastním ucel='vratka',
-    // který se nepočítá ani do prodejPoukazu výš.
-    const vratkyFiltr = platbyFiltr.filter(p => p.typ === 'vratka' && p.zpusob_platby !== 'poukaz');
+    // který se nepočítá ani do prodejPoukazu výš. EET Etapa 3 — skutečné
+    // vratky zrušených poukazů (poukazy_zruseni) patří sem taky, sjednocené
+    // na stejný tvar (záporná castka, rezervace_id vždy null).
+    const poukazZruseniVratkyFiltr = pouzZrus.rows
+      .map(p => ({ ...p, den: p.vytvoreno.toISOString().slice(0, 10) }))
+      .filter(p => vObdobi(p.den));
+    const vratkyFiltr = [
+      ...platbyFiltr.filter(p => p.typ === 'vratka' && p.zpusob_platby !== 'poukaz').map(p => ({ ...p, rezervace_id: p.rezervace_id, zdroj: 'rezervace' })),
+      ...poukazZruseniVratkyFiltr.map(p => ({ id: p.id, rezervace_id: null, castka: -Number(p.castka), zpusob_platby: p.zpusob_platby, cislo_paragonu: p.cislo_paragonu, vytvoreno: p.vytvoreno, zdroj: 'poukaz_zruseni', poukaz_id: p.poukaz_id }))
+    ];
 
     // E) Prodej produktů
     const produktyFiltr = produktyPolozky.filter(p => vObdobi(p.datum));
@@ -5721,7 +5914,7 @@ app.get('/api/admin/ucetnictvi', async (req, res) => {
         celkem: vratkyFiltr.reduce((s, p) => s + Math.abs(Number(p.castka)), 0),
         pocet: vratkyFiltr.length,
         seznam: vratkyFiltr.map(p => ({
-          id: p.id, rezervace_id: p.rezervace_id, castka: Number(p.castka),
+          id: p.id, rezervace_id: p.rezervace_id, poukaz_id: p.poukaz_id || null, castka: Number(p.castka),
           zpusob_platby: p.zpusob_platby, vytvoreno: p.vytvoreno.toISOString(), cislo_paragonu: p.cislo_paragonu
         }))
       },
