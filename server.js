@@ -42,6 +42,13 @@ db.on('error', (err) => console.error('Neočekávaná chyba databázového spoje
 const ADMIN_HESLO = process.env.ADMIN_HESLO;
 const CRON_KLIC = process.env.CRON_KLIC; // sdílené heslo pro denní úlohu (připomínky, žádosti o recenzi) i pro retenční cron (Fáze 7G.3)
 
+// Přijme CRON_KLIC buď v hlavičce (X-Cron-Klic — nekončí v URL/access logu), nebo
+// (zpětná kompatibilita se stávajícími cron-job.org záznamy) v query parametru
+// "klic". Hlavička má přednost, pokud je poslaná obojí.
+function overenCronKlic(req) {
+  return !!CRON_KLIC && (req.get('x-cron-klic') || req.query.klic) === CRON_KLIC;
+}
+
 // Krok 1 přípravy na EET 2.0 (sjednocení způsobů plateb) — každý peněžní
 // endpoint měl dřív svůj vlastní nezávislý seznam povolených hodnot
 // zpusob_platby (4 různé literály). Tady je to teď na jednom místě, ALE
@@ -6285,7 +6292,7 @@ app.get('/api/admin/statistiky', async (req, res) => {
 //    pořád "datum = včera", pořád vlastní pozadano_recenze, není ovlivněný
 //    vypnutím připomínek.
 app.get('/api/cron/denni', async (req, res) => {
-  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+  if (!overenCronKlic(req)) {
     return res.status(401).json({ chyba: 'Neplatný klíč.' });
   }
   try {
@@ -6380,7 +6387,7 @@ app.get('/api/cron/denni', async (req, res) => {
 // naplánovat na přesný čas podle sebe (např. 7:00 ráno), nezávisle na tom,
 // jak často/kdy běží connect úloha pro připomínky. Stejný sdílený CRON_KLIC.
 app.get('/api/cron/ranni-prehled', async (req, res) => {
-  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+  if (!overenCronKlic(req)) {
     return res.status(401).json({ chyba: 'Neplatný klíč.' });
   }
   try {
@@ -6416,7 +6423,7 @@ app.get('/api/cron/ranni-prehled', async (req, res) => {
 // neprovádí APPLY — automatický scheduler nesmí sám anonymizovat data, ani
 // když jsou retenční lhůty nastavené (viz 7G.2 sekce 11/18, bod 10).
 app.post('/api/cron/retence', async (req, res) => {
-  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+  if (!overenCronKlic(req)) {
     return res.status(401).json({ chyba: 'Neplatný klíč.' });
   }
   try {
@@ -6432,7 +6439,7 @@ app.post('/api/cron/retence', async (req, res) => {
 // cron-job.org + CRON_KLIC). Bez produkčního certifikátu (TEST, nebo
 // produkce před aktivací) je to bezpečný no-op.
 app.get('/api/cron/eet-odeslat', async (req, res) => {
-  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+  if (!overenCronKlic(req)) {
     return res.status(401).json({ chyba: 'Neplatný klíč.' });
   }
   try {
@@ -6461,7 +6468,7 @@ app.get('/api/cron/eet-odeslat', async (req, res) => {
 // kontrole je ruční tlačítko v adminu (POST /admin/eet/dohled/zkontrolovat),
 // co volá přesně tuhle stejnou funkci.
 app.get('/api/cron/eet-dohled', async (req, res) => {
-  if (!CRON_KLIC || req.query.klic !== CRON_KLIC) {
+  if (!overenCronKlic(req)) {
     return res.status(401).json({ chyba: 'Neplatný klíč.' });
   }
   try {
