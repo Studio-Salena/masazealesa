@@ -278,8 +278,12 @@ create table if not exists poukazy_historie (
   castka numeric not null, -- vždy kladná = čerpaná částka
   rezervace_id integer references rezervace(id) on delete set null,
   prodej_id integer references prodeje(id) on delete set null,
-  vytvoreno timestamptz not null default now()
+  vytvoreno timestamptz not null default now(),
+  -- EET Etapa 2 — ochrana proti dvojímu čerpání (dvojklik/retry u POST
+  -- .../uplatnit); NULL u řádků bez klíče (starší administrace, prodejna).
+  idempotency_klic text
 );
+create unique index if not exists poukazy_historie_idempotency_klic_uq on poukazy_historie (idempotency_klic) where idempotency_klic is not null;
 
 -- Jednorázové slevové kupóny na konkrétní marketingovou akci (např. "100 Kč
 -- sleva na první masáž") — záměrně ODDĚLENO od dárkových poukazů (jiný účel:
@@ -798,6 +802,16 @@ create table if not exists eet_nevyresena_kontaktnost (
   vyreseno_kdy timestamptz,
   vyreseno_kontaktni boolean,
   vyreseno_poznamka text,
+  -- EET Etapa 2 — stejná fronta se teď plní ze dvou RŮZNÝCH důvodů: buď je
+  -- nejasná kontaktnost (Etapa 1), nebo je nejasný PŮVOD hodnoty poukazu
+  -- (darovaný/nedoložený/zaplacený před metodickou hranicí, viz
+  -- puvodPoukazuProEet v server.js) — "duvod" rozlišuje, co admin vlastně
+  -- dořešuje; urceno_cerp_zuct/cerp_zuct zachovávají hodnoty z doby založení
+  -- položky, ať se při dodatečné evidenci nezapomenou (viz zaevidovatEetZdroj).
+  duvod text not null default 'kontaktnost' check (duvod in ('kontaktnost','puvod')),
+  puvod text,
+  urceno_cerp_zuct numeric,
+  cerp_zuct numeric,
   unique (zdroj_typ, zdroj_id)
 );
 

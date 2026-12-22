@@ -85,6 +85,25 @@ function urcitKontaktniProEet(zpusobPlatby, kontaktniPlatba) {
   if (kontaktniPlatba === true || kontaktniPlatba === false) return kontaktniPlatba;
   return 'nevyreseno';
 }
+// EET Etapa 2 — poukazy sloužily jako platidlo i předtím, než EET u Alesy
+// vůbec existovalo; hranice odděluje poukazy zaplacené PŘED zprovozněním
+// téhle evidence (k nim chybí odpovídající "urceno_cerp_zuct" ze dne prodeje,
+// protože se tehdy vůbec nezapisoval) od těch zaplacených PO ní. Není to
+// datum aktivace EET v produkci (ta zůstává vypnutá) — je to jen metodická
+// hranice, od které má smysl čerpání bez obav automaticky evidovat.
+const EET_HRANICE_METODIKY = '2027-01-01';
+// Původ hodnoty na poukazu pro účely EET čerpání — ROZLIŠUJE SE SAMOSTATNĚ
+// od kontaktnosti (ta se posuzuje zvlášť, viz volání níž): 'darovany' (nikdy
+// nebyl zaplacen, viz ucelPoukazu==='dar' u prodeje), 'nedolozeny' (historický
+// poukaz bez záznamu o platbě, stav_uhrady IS NULL) a 'predaktivaci' (prokazatelně
+// zaplacený, ale PŘED EET_HRANICE_METODIKY — chybí mu párový "urceno_cerp_zuct")
+// nejsou nikdy automaticky evidovány jako tržba; jen 'zaplaceny' je.
+function puvodPoukazuProEet(poukaz) {
+  if (poukaz.ucel === 'dar') return 'darovany';
+  if (poukaz.stav_uhrady !== 'zaplaceno') return 'nedolozeny';
+  if (poukaz.zaplaceno_kdy && new Date(poukaz.zaplaceno_kdy) < new Date(EET_HRANICE_METODIKY)) return 'predaktivaci';
+  return 'zaplaceny';
+}
 const EMAIL_MAJITELKY = 'info@masazealesa.cz'; // kam chodí upozornění na novou rezervaci / žádost o poukaz z webu
 
 // Fáze 7G.3 — bezpečnostní limit na jedno spuštění POST /api/admin/retence/apply,
@@ -2472,14 +2491,29 @@ function ziskatProdukcniEetOpts() {
 // NIKDY automaticky nepovažuje za kontaktní — místo zápisu do evidovana_
 // trzba se založí (idempotentně, UNIQUE(zdroj_typ,zdroj_id)) čekající
 // záznam v eet_nevyresena_kontaktnost k ručnímu dořešení adminem.
-async function zaevidovatEetZdroj(client, cfg, { pokladniUdalostId, smer, zdrojTyp, zdrojId, castka, datTrzby, urcenoCerpZuct = null, cerpZuct = null, kontaktni = true }) {
+//
+// EET Etapa 2 — nepovinný parametr "puvod" (výchozí 'zaplaceny' = beze
+// změny pro volající, co ho nepředávají): posuzuje se SAMOSTATNĚ a PŘED
+// kontaktností (viz puvodPoukazuProEet) — "darovany"/"nedolozeny"/
+// "predaktivaci" se nikdy automaticky nezaeviduje jako tržba, i kdyby
+// byla kontaktnost nesporná — rovnou skončí ve frontě "nevyreseno"
+// (duvod='puvod'), ne tiché "neeviduje" — rozhodnutí je na adminovi.
+async function zaevidovatEetZdroj(client, cfg, { pokladniUdalostId, smer, zdrojTyp, zdrojId, castka, datTrzby, urcenoCerpZuct = null, cerpZuct = null, kontaktni = true, puvod = 'zaplaceny' }) {
   if (!cfg.zapnuta) return null;
+  if (puvod !== 'zaplaceny') {
+    await client.query(
+      `INSERT INTO eet_nevyresena_kontaktnost (zdroj_typ, zdroj_id, castka, smer, dat_trzby, duvod, puvod, urceno_cerp_zuct, cerp_zuct)
+       VALUES ($1,$2,$3,$4,$5,'puvod',$6,$7,$8) ON CONFLICT (zdroj_typ, zdroj_id) DO NOTHING`,
+      [zdrojTyp, zdrojId, castka, smer, datTrzby, puvod, urcenoCerpZuct, cerpZuct]
+    );
+    return null;
+  }
   if (kontaktni === false) return null;
   if (kontaktni === 'nevyreseno') {
     await client.query(
-      `INSERT INTO eet_nevyresena_kontaktnost (zdroj_typ, zdroj_id, castka, smer, dat_trzby)
-       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (zdroj_typ, zdroj_id) DO NOTHING`,
-      [zdrojTyp, zdrojId, castka, smer, datTrzby]
+      `INSERT INTO eet_nevyresena_kontaktnost (zdroj_typ, zdroj_id, castka, smer, dat_trzby, duvod, urceno_cerp_zuct, cerp_zuct)
+       VALUES ($1,$2,$3,$4,$5,'kontaktnost',$6,$7) ON CONFLICT (zdroj_typ, zdroj_id) DO NOTHING`,
+      [zdrojTyp, zdrojId, castka, smer, datTrzby, urcenoCerpZuct, cerpZuct]
     );
     return null;
   }
@@ -2505,7 +2539,13 @@ async function vyresitNevyresenouKontaktnost(client, id, kontaktniAno, poznamka)
     eetVysledek = await zaevidovatEetZdroj(client, cfg, {
       pokladniUdalostId: ziskatPokladniUdalostId(null),
       smer: polozka.smer, zdrojTyp: polozka.zdroj_typ, zdrojId: polozka.zdroj_id,
-      castka: Number(polozka.castka), datTrzby: polozka.dat_trzby, kontaktni: true
+      castka: Number(polozka.castka), datTrzby: polozka.dat_trzby, kontaktni: true,
+      // Etapa 2 — ať šlo o nevyřešenou kontaktnost, nebo o nevyřešený původ
+      // (viz duvod), admin tímhle "ano" potvrzuje skutečnou tržbu — urceno_
+      // cerp_zuct/cerp_zuct z doby založení položky se musí zachovat beze
+      // změny, jinak by se při doplatku/čerpání poukazu ztratilo rozlišení.
+      urcenoCerpZuct: polozka.urceno_cerp_zuct != null ? Number(polozka.urceno_cerp_zuct) : null,
+      cerpZuct: polozka.cerp_zuct != null ? Number(polozka.cerp_zuct) : null
     });
   }
   await client.query(
@@ -2602,6 +2642,25 @@ async function zkontrolovatIdempotentniProdejProduktu(client, klic, produktId, m
   if (!sedi) return false;
   const { rows: [produkt] } = await client.query('SELECT * FROM produkty WHERE id = $1', [produktId]);
   return { ok: true, prodej: existujici, produkt: produkt || null, idempotentni: true };
+}
+// EET Etapa 2 — čerpání poukazu (POST .../uplatnit) dřív nemělo ŽÁDNOU
+// ochranu proti opakovanému požadavku (dvojklik/retry): každé volání
+// založilo nový řádek v poukazy_historie s novým id, takže ani unikátní
+// (zdroj_typ, zdroj_id) na evidovana_trzba_zdroje druhé odečtení nezachytilo
+// — stejný princip jako zkontrolovatIdempotentniProdejProduktu výš.
+async function zkontrolovatIdempotentniUplatneniPoukazu(client, klic, poukazId, castka, rezervaceId) {
+  const { rows: [existujici] } = await client.query('SELECT * FROM poukazy_historie WHERE idempotency_klic = $1', [klic]);
+  if (!existujici) return null;
+  const sedi = Number(existujici.poukaz_id) === Number(poukazId) && Number(existujici.castka) === Number(castka)
+    && (existujici.rezervace_id || null) === (rezervaceId || null);
+  if (!sedi) return false;
+  const { rows: [poukaz] } = await client.query('SELECT * FROM poukazy WHERE id = $1', [poukazId]);
+  let rezervace = null;
+  if (existujici.rezervace_id) {
+    const { rows: [r] } = await client.query('SELECT * FROM rezervace WHERE id = $1', [existujici.rezervace_id]);
+    rezervace = r || null;
+  }
+  return { ok: true, poukaz: poukaz || null, rezervace, idempotentni: true };
 }
 // Krok 3b, bod 5 (ZATÍM NEOVĚŘENO) — "vratka jako poukaz" nevyplácí žádnou
 // hotovost (klientka dostane nový poukaz místo peněz zpět) a dosavadní
@@ -3639,6 +3698,10 @@ app.post('/api/admin/poukazy', async (req, res) => {
     let eetVysledekZaevidovani = null;
     if (stavUhrady === 'zaplaceno') {
       const eetCfg = await ziskatEetKonfiguraci(client);
+      // Etapa 2 — u poukazu NA ČÁSTKU (hodnotový, konkretni_masaz NULL) se
+      // tahle zaplacená hodnota zároveň VYHRAZUJE pro budoucí čerpání
+      // (urcenoCerpZuct) — u poukazu na konkrétní masáž se žádné další
+      // čerpání neeviduje (viz /uplatnit), takže tam urcenoCerpZuct nemá smysl.
       eetVysledekZaevidovani = await zaevidovatEetZdroj(client, eetCfg, {
         pokladniUdalostId: ziskatPokladniUdalostId(klic),
         smer: 'prijem',
@@ -3646,7 +3709,8 @@ app.post('/api/admin/poukazy', async (req, res) => {
         zdrojId: poukaz.id,
         castka: Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0),
         datTrzby: poukaz.zaplaceno_kdy,
-        kontaktni: urcitKontaktniProEet(zpusobPlatbyFinal, kontaktniPlatbaFinal)
+        kontaktni: urcitKontaktniProEet(zpusobPlatbyFinal, kontaktniPlatbaFinal),
+        urcenoCerpZuct: poukaz.konkretni_masaz ? null : Number(poukaz.hodnota) - Number(poukaz.sleva_kc || 0)
       });
     }
 
@@ -3795,7 +3859,9 @@ app.patch('/api/admin/poukazy/:id/potvrdit-platbu', async (req, res) => {
       zdrojId: aktualizovany.id,
       castka: Number(aktualizovany.hodnota) - Number(aktualizovany.sleva_kc || 0),
       datTrzby: aktualizovany.zaplaceno_kdy,
-      kontaktni: urcitKontaktniProEet(zpusob_platby, kontaktniPlatbaKUlozeni)
+      kontaktni: urcitKontaktniProEet(zpusob_platby, kontaktniPlatbaKUlozeni),
+      // Etapa 2 — stejný princip jako u POST /admin/poukazy výš.
+      urcenoCerpZuct: aktualizovany.konkretni_masaz ? null : Number(aktualizovany.hodnota) - Number(aktualizovany.sleva_kc || 0)
     });
     await client.query('COMMIT');
     naplanovatOkamziteOdeslaniPoPlatbe(eetVysledekZaevidovani);
@@ -3984,11 +4050,29 @@ app.post('/api/admin/poukazy/:id/uplatnit', async (req, res) => {
   if (!Number.isFinite(castka) || castka <= 0) {
     return res.status(400).json({ chyba: 'Zadejte prosím kladnou částku k uplatnění.' });
   }
+  // Etapa 2 — nepovinný idempotenční klíč, stejný princip jako u ostatních
+  // plateb (chybějící = starší administrace/UI, chová se jako dřív).
+  const klic = req.body && req.body.idempotency_klic ? String(req.body.idempotency_klic).trim() : null;
+  if (klic && klic.length > 100) return res.status(400).json({ chyba: 'Neplatný idempotenční klíč.' });
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+
+    if (klic) {
+      const vysledekIdempotence = await zkontrolovatIdempotentniUplatneniPoukazu(client, klic, req.params.id, castka, rezervaceId);
+      if (vysledekIdempotence) { await client.query('COMMIT'); return res.json(vysledekIdempotence); }
+      if (vysledekIdempotence === false) { await client.query('ROLLBACK'); return res.status(409).json(CHYBA_IDEMPOTENTNI_KONFLIKT); }
+    }
+
     const { rows: [poukaz] } = await client.query('SELECT * FROM poukazy WHERE id = $1 FOR UPDATE', [req.params.id]);
     if (!poukaz) { await client.query('ROLLBACK'); return res.status(404).json({ chyba: 'Poukaz nebyl nalezen.' }); }
+    // Souběžný požadavek SE STEJNÝM klíčem mohl mezitím doběhl (čekal na
+    // zámek výš) — stejný princip jako u prodejny/produktů.
+    if (klic) {
+      const vysledekIdempotence = await zkontrolovatIdempotentniUplatneniPoukazu(client, klic, req.params.id, castka, rezervaceId);
+      if (vysledekIdempotence) { await client.query('COMMIT'); return res.json(vysledekIdempotence); }
+      if (vysledekIdempotence === false) { await client.query('ROLLBACK'); return res.status(409).json(CHYBA_IDEMPOTENTNI_KONFLIKT); }
+    }
     if (poukaz.stav === 'zruseny') { await client.query('ROLLBACK'); return res.status(400).json({ chyba: 'Poukaz je zrušený, nelze ho uplatnit.' }); }
     if (poukaz.stav === 'pouzity' || Number(poukaz.zustatek) <= 0) {
       await client.query('ROLLBACK');
@@ -4039,27 +4123,50 @@ app.post('/api/admin/poukazy/:id/uplatnit', async (req, res) => {
     );
     // Historie čerpání (viz poukazy_historie v schema.sql) — zapisuje se VŽDY,
     // i bez návázání na rezervaci, ať je tahle částka v budoucnu dohledatelná.
-    const { rows: [historieRadek] } = await client.query(
-      `INSERT INTO poukazy_historie (poukaz_id, castka, rezervace_id) VALUES ($1,$2,$3) RETURNING id, vytvoreno`,
-      [req.params.id, castka, rezervaceId]
-    );
-    // Krok 3b — EET evidence ČERPÁNÍ poukazu. Jen u poukazu "na částku"
-    // (konkretni_masaz je NULL) — u poukazu na konkrétní službu se evidovaná
-    // tržba vytvořila už při PRODEJI (viz POST /poukazy výš) a čerpání
-    // samo o sobě novou tržbu nevytváří (odběr už dřív zaplacené služby,
-    // viz zpráva k Kroku 3b, bod 5 — úředně potvrzené, ne neověřené).
+    let historieRadek;
+    try {
+      ({ rows: [historieRadek] } = await client.query(
+        `INSERT INTO poukazy_historie (poukaz_id, castka, rezervace_id, idempotency_klic) VALUES ($1,$2,$3,$4) RETURNING id, vytvoreno`,
+        [req.params.id, castka, rezervaceId, klic]
+      ));
+    } catch (e) {
+      // Souběh dvou požadavků se STEJNÝM klíčem — unikátní index je tu
+      // skutečná pojistka (kontroly výš jsou jen rychlý early-exit).
+      if (klic && e.code === '23505') {
+        await client.query('ROLLBACK');
+        const clientOverit = await db.connect();
+        try {
+          const vysledekIdempotence = await zkontrolovatIdempotentniUplatneniPoukazu(clientOverit, klic, req.params.id, castka, rezervaceId);
+          if (vysledekIdempotence) return res.json(vysledekIdempotence);
+          return res.status(409).json(CHYBA_IDEMPOTENTNI_KONFLIKT);
+        } finally {
+          clientOverit.release();
+        }
+      }
+      throw e;
+    }
+    // Krok 3b / Etapa 2 — EET evidence ČERPÁNÍ poukazu. Jen u poukazu "na
+    // částku" (konkretni_masaz je NULL) — u poukazu na konkrétní službu se
+    // evidovaná tržba vytvořila už při PRODEJI (viz POST /poukazy výš) a
+    // čerpání samo o sobě novou tržbu nevytváří. Kontaktnost u čerpání se
+    // posuzuje SAMOSTATNĚ od prodeje — čerpání vzniká jen tím, že se v
+    // salonu fyzicky poskytla masáž, proto je vždy kontaktní (na rozdíl od
+    // prodeje, který může proběhnout čistě na dálku). Původ hodnoty (darovaný/
+    // nedoložený/před metodickou hranicí) se ale posuzuje taky, a může
+    // čerpání i tak poslat do fronty "nevyreseno" (viz zaevidovatEetZdroj).
     let eetVysledekZaevidovani = null;
     if (!poukaz.konkretni_masaz) {
       const eetCfg = await ziskatEetKonfiguraci(client);
       eetVysledekZaevidovani = await zaevidovatEetZdroj(client, eetCfg, {
-        pokladniUdalostId: ziskatPokladniUdalostId(null),
+        pokladniUdalostId: ziskatPokladniUdalostId(klic),
         smer: 'prijem',
         zdrojTyp: 'poukaz_historie',
         zdrojId: historieRadek.id,
         castka,
         datTrzby: historieRadek.vytvoreno,
-        urcenoCerpZuct: castka,
-        cerpZuct: castka
+        cerpZuct: castka,
+        kontaktni: true,
+        puvod: puvodPoukazuProEet(poukaz)
       });
     }
     await client.query('COMMIT');
@@ -5005,6 +5112,7 @@ app.post('/api/admin/prodejna', async (req, res) => {
     let poukazId = null;
     let poukazCastka = null;
     let poukazKonkretniMasaz = null;
+    let poukazPuvod = null;
     let zbytek = cenaNum;
     if (poukaz_kod && poukaz_kod.trim()) {
       const { rows: [poukaz] } = await client.query('SELECT * FROM poukazy WHERE upper(kod) = upper($1) FOR UPDATE', [poukaz_kod.trim()]);
@@ -5034,6 +5142,7 @@ app.post('/api/admin/prodejna', async (req, res) => {
       );
       poukazId = poukaz.id;
       poukazKonkretniMasaz = poukaz.konkretni_masaz;
+      poukazPuvod = puvodPoukazuProEet(poukaz);
     }
     // Zbytek ceny (po odečtení poukazu, pokud byl zadaný) musí mít platný,
     // VÝSLOVNĚ potvrzený způsob platby — bez poukazu je tohle prostě celá
@@ -5091,11 +5200,14 @@ app.post('/api/admin/prodejna', async (req, res) => {
     const pokladniUdalostId = ziskatPokladniUdalostId(klic);
     let eetVysledekZaevidovani = null;
     if (poukazId && Number(poukazCastka) > 0 && !poukazKonkretniMasaz) {
+      // Etapa 2 — stejný princip jako u /uplatnit: čerpání v prodejně se
+      // eviduje přes cerpZuct (ne urcenoCerpZuct), kontaktnost je tu vždy
+      // jistá (prodejna = vždy osobně v salonu) a původ se posuzuje zvlášť.
       eetVysledekZaevidovani = await zaevidovatEetZdroj(client, eetCfg, {
         pokladniUdalostId, smer: 'prijem', zdrojTyp: 'poukaz_historie',
         zdrojId: historieRadek.id,
         castka: Number(poukazCastka), datTrzby: prodej.vytvoreno,
-        urcenoCerpZuct: Number(poukazCastka), cerpZuct: Number(poukazCastka)
+        cerpZuct: Number(poukazCastka), kontaktni: true, puvod: poukazPuvod
       });
     }
     if (zbytek > 0) {

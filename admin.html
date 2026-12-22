@@ -2592,12 +2592,20 @@ async function nacistEetNevyresene() {
   try {
     const seznam = await adminFetch(API + '/admin/eet/nevyresene-kontaktnosti').then(r => r.json());
     if (!seznam.length) { el.innerHTML = '<span style="color:var(--text-light)">Žádné čekající položky.</span>'; return; }
-    el.innerHTML = seznam.map(p => `
+    // Etapa 2 — stejná fronta teď řeší dvě různé otázky (viz "duvod"):
+    // nejasnou kontaktnost (Etapa 1), nebo nejasný původ hodnoty poukazu
+    // (darovaný/nedoložený/zaplacený před metodickou hranicí).
+    const popisPuvodu = { darovany: 'darovaný poukaz', nedolozeny: 'nedoložený/historický poukaz', predaktivaci: 'zaplaceno před metodickou hranicí' };
+    el.innerHTML = seznam.map(p => {
+      const jePuvod = p.duvod === 'puvod';
+      const otazka = jePuvod ? (popisPuvodu[p.puvod] || 'nejasný původ') : 'nejasná kontaktnost';
+      return `
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--tan-light)">
-        <span>${escapeHtml(p.zdroj_typ)} #${p.zdroj_id} · ${Number(p.castka).toLocaleString('cs-CZ')} Kč · ${new Date(p.dat_trzby).toLocaleDateString('cs-CZ')}</span>
-        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, true)">✅ Byla kontaktní</button>
-        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, false)">🚫 Nebyla kontaktní</button>
-      </div>`).join('');
+        <span>${escapeHtml(p.zdroj_typ)} #${p.zdroj_id} · ${Number(p.castka).toLocaleString('cs-CZ')} Kč · ${new Date(p.dat_trzby).toLocaleDateString('cs-CZ')} · ${escapeHtml(otazka)}</span>
+        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, true)">${jePuvod ? '✅ Ano, zaevidovat' : '✅ Byla kontaktní'}</button>
+        <button class="btn btn-outline btn-sm" onclick="vyresitEetNevyresenou(${p.id}, false)">${jePuvod ? '🚫 Ne, nezaevidovat' : '🚫 Nebyla kontaktní'}</button>
+      </div>`;
+    }).join('');
   } catch (e) {
     el.innerHTML = '<span style="color:#c0392b">Načtení se nepodařilo.</span>';
   }
@@ -3181,14 +3189,28 @@ async function ulozitPoznamkuRezervace(id) {
   await loadRezervace();
   otevritDetailRezervace(id);
 }
+// Etapa 2 — idempotenční klíč pro čerpání poukazu, stejný princip jako
+// zpIdempotence u "Zaznamenat platbu": stejné zadání jako u PŘEDCHOZÍHO
+// nejistého pokusu u téhož poukazu = opakování (stejný klíč), jinak nové.
+const uplatnitIdempotence = {};
+function ziskatUplatnitKlic(poukazId, castka, rezervaceId) {
+  const predchozi = uplatnitIdempotence[poukazId];
+  const rid = rezervaceId || null;
+  if (predchozi && predchozi.castka === castka && predchozi.rezervaceId === rid) return predchozi.klic;
+  const klic = crypto.randomUUID();
+  uplatnitIdempotence[poukazId] = { klic, castka, rezervaceId: rid };
+  return klic;
+}
 async function uplatnitPoukazNaRezervaci(rezervaceId, kod) {
   const castka = Number(document.getElementById('platbaPoukazCastka').value);
   if (!castka || castka <= 0) { alert('Zadejte prosím kladnou částku.'); return; }
   const seznam = await adminFetch(API + '/admin/poukazy').then(r => r.json());
   const p = seznam.find(x => x.kod === kod);
   if (!p) { alert('Poukaz s kódem "' + kod + '" nebyl nalezen v evidenci poukazů — ověřte ho ručně v sekci Poukazy.'); return; }
-  const res = await adminFetch(API + '/admin/poukazy/' + p.id + '/uplatnit', { method: 'POST', body: JSON.stringify({ castka, rezervace_id: rezervaceId }) });
+  const idempotency_klic = ziskatUplatnitKlic(p.id, castka, rezervaceId);
+  const res = await adminFetch(API + '/admin/poukazy/' + p.id + '/uplatnit', { method: 'POST', body: JSON.stringify({ castka, rezervace_id: rezervaceId, idempotency_klic }) });
   const data = await res.json();
+  if (res.ok) delete uplatnitIdempotence[p.id];
   if (!res.ok) { alert(data.chyba || 'Uplatnění poukazu se nepodařilo.'); return; }
   await loadRezervace();
   otevritDetailRezervace(rezervaceId);
@@ -3949,8 +3971,10 @@ async function uplatnitPoukaz(id) {
   const castka = Number(document.getElementById('uplatnitCastka' + id).value);
   if (!castka || castka <= 0) { alert('Zadejte prosím kladnou částku.'); return; }
   if (!confirm('Uplatnit ' + castka.toLocaleString('cs-CZ') + ' Kč z tohoto poukazu?')) return;
-  const res = await adminFetch(API + '/admin/poukazy/' + id + '/uplatnit', { method: 'POST', body: JSON.stringify({ castka }) });
+  const idempotency_klic = ziskatUplatnitKlic(id, castka, null);
+  const res = await adminFetch(API + '/admin/poukazy/' + id + '/uplatnit', { method: 'POST', body: JSON.stringify({ castka, idempotency_klic }) });
   const data = await res.json();
+  if (res.ok) delete uplatnitIdempotence[id];
   if (!res.ok) { alert(data.chyba || 'Uplatnění se nepodařilo.'); return; }
   document.getElementById('hledatPoukazKod').value = '';
   document.getElementById('poukazHledaniVysledek').innerHTML = '';

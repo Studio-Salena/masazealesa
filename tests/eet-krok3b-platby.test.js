@@ -257,6 +257,11 @@ async function main() {
 
   // 8) Čerpání poukazu NA ČÁSTKU bez rezervace → EET zdroj (cerp_zuct)
   {
+    // Etapa 2 — poukaz byl právě teď (reálné "dnes") zaplacený PŘED
+    // EET_HRANICE_METODIKY v server.js, takže by bez téhle úpravy jeho
+    // čerpání skončilo jako "predaktivaci" (nevyreseno), ne jako běžné
+    // okamžité zaevidování, které tenhle scénář testuje.
+    await c.query(`UPDATE poukazy SET zaplaceno_kdy = '2027-03-01' WHERE id = $1`, [poukazNaCastkuId]);
     const zustatekPred = Number((await adminFetch(`/admin/poukazy`).then(r => r.json())).find(p => p.id === poukazNaCastkuId).zustatek);
     const castka = Math.min(50, zustatekPred);
     const res = await adminFetch(`/admin/poukazy/${poukazNaCastkuId}/uplatnit`, { method: 'POST', body: JSON.stringify({ castka }) });
@@ -296,6 +301,8 @@ async function main() {
     });
     const poukaz = (await resVydani.json()).poukaz;
     uklidPoukazy.push(poukaz.id);
+    // Etapa 2 — stejný důvod jako u scénáře 8 výš.
+    await c.query(`UPDATE poukazy SET zaplaceno_kdy = '2027-03-01' WHERE id = $1`, [poukaz.id]);
     const cena = Number(poukaz.hodnota) + 390; // cena je o 390 vyšší než zůstatek na poukazu -> kombinace
     const res = await adminFetch('/admin/prodejna', {
       method: 'POST', body: JSON.stringify({ masaz: 'TEST-EET3B kombinovana platba', cena, zpusob_platby: 'hotove', poukaz_kod: poukaz.kod })
